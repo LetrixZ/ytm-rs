@@ -24,6 +24,8 @@ mod deeplink;
 mod destination;
 mod discord;
 mod dock;
+#[cfg(target_os = "macos")]
+mod dock_icon;
 mod downloads;
 mod hotkeys;
 mod images;
@@ -39,6 +41,7 @@ mod link;
 mod listenbrainz;
 mod locale;
 mod lyrics;
+mod lyrics_cache;
 mod m4a;
 mod media;
 mod model;
@@ -119,14 +122,14 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
-    // A jam link (`ytm-rs://jam/CODE` or the https share link): hand it to the running
-    // instance if there is one, else join once this one is up. Before `init_logging`,
-    // which would truncate the running instance's log file.
-    if let Some(code) = deeplink::from_args() {
-        if deeplink::forward_to_running(&code) {
+    // A link (a jam's, or a song, album, artist or playlist on YouTube Music or YouTube):
+    // hand it to the running instance if there is one, else open it once this one is up.
+    // Before `init_logging`, which would truncate the running instance's log file.
+    if let Some((link, msg)) = deeplink::from_args() {
+        if deeplink::forward_to_running(&msg) {
             return Ok(());
         }
-        deeplink::push(code);
+        deeplink::push(link);
     } else if deeplink::forward_show() {
         return Ok(());
     }
@@ -233,7 +236,7 @@ fn main() -> eframe::Result {
                 }
             };
 
-            // Jam links from later launches arrive over a pipe (first instance only).
+            // Links from later launches arrive over a pipe (first instance only).
             deeplink::listen(wake);
             // macOS: a click on the Dock icon asks for the window, also after × hid it there.
             dock::install(wake);

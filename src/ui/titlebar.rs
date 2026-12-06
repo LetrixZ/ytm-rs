@@ -29,7 +29,14 @@ const NOTCH_PAD_EDGE: f32 = 3.0;
 const NOTCH_PAD_IN: f32 = 8.0;
 /// The curve where the notch meets the window's top edge, and its rounded bottom corner.
 const NOTCH_FLARE: f32 = 8.0;
-const NOTCH_CURVE: f32 = 14.0;
+/// The notch's rounded bottom corner, as round as the theme's corners.
+fn notch_curve() -> u8 {
+    theme::corner(14.0) as u8
+}
+/// A button's corners in a notch, as round as the theme's corners.
+pub fn button_radius() -> f32 {
+    theme::corner(7.0)
+}
 /// Between the window buttons and what a page puts in the notch: a thin line.
 const NOTCH_SEP: f32 = 7.0;
 const BUTTONS_W: f32 = 3.0 * NOTCH_BUTTON.x + 2.0 * NOTCH_GAP;
@@ -108,16 +115,15 @@ pub fn init(data_dir: &std::path::Path) {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const LIGHTS_X: f32 = 20.0;
 const LIGHTS_W: f32 = 84.0;
-
-/// The three window buttons, from the left edge of the first to the right edge of the
-/// last (macOS 26's; earlier ones are a little narrower). `LIGHTS_W` is the room kept
-/// for them at the top left; this is the buttons alone.
 const LIGHTS_SPAN: f32 = 60.0;
 
-/// The narrowest the sidebar's icon rail can be: on macOS the window buttons sit over its
-/// top, with as much room after them as before, so its edge doesn't run up against them.
-/// It stays this wide in fullscreen, where they're hidden, so the rail doesn't jump going
-/// in and out.
+#[cfg(target_os = "macos")]
+const SIDEBAR_BUTTON_SIZE: f32 = 34.0;
+#[cfg(target_os = "macos")]
+const SIDEBAR_BUTTON_INSET: f32 = 14.0;
+
+/// Center the traffic lights over the collapsed rail. The toggle shares the top row
+/// with the content, so it doesn't need space down the full height of the sidebar.
 pub fn rail_min() -> f32 {
     if inset() { LIGHTS_X + LIGHTS_SPAN + LIGHTS_X } else { 0.0 }
 }
@@ -300,7 +306,7 @@ fn classic_rect(ctx: &egui::Context) -> Option<Rect> {
 /// The fill behind a highlighted button in a notch.
 pub fn notch_highlight(ui: &Ui, r: Rect, h: f32, down: bool) {
     if h > 0.0 {
-        ui.painter().rect_filled(r, 7.0, theme::glass(if down { 0.20 } else { 0.14 } * h));
+        ui.painter().rect_filled(r, button_radius(), theme::glass(if down { 0.20 } else { 0.14 } * h));
     }
 }
 
@@ -310,7 +316,7 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
     let resp = super::widgets::named(resp, name).on_hover_text(name).on_hover_cursor(CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || on, 0.12);
     notch_highlight(ui, r, h, resp.is_pointer_button_down_on());
-    super::widgets::focus_ring(ui, &resp, r, 7.0);
+    super::widgets::focus_ring(ui, &resp, r, button_radius());
     super::widgets::icon_at(ui, r.center(), glyph, size, theme::lerp_color(theme::text_dim(), theme::text(), h));
     resp
 }
@@ -322,8 +328,8 @@ pub fn notch_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let resp = super::widgets::named(resp, label).on_hover_cursor(CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
-    ui.painter().rect_filled(r, 7.0, theme::lerp_color(theme::glass(0.12 + 0.06 * h), theme::text(), s));
-    super::widgets::focus_ring(ui, &resp, r, 7.0);
+    ui.painter().rect_filled(r, button_radius(), theme::lerp_color(theme::glass(0.12 + 0.06 * h), theme::text(), s));
+    super::widgets::focus_ring(ui, &resp, r, button_radius());
     let fg = theme::lerp_color(theme::text(), Color32::from_gray(15), s);
     ui.painter().galley(r.center() - text.size() / 2.0, text, fg);
     resp
@@ -337,8 +343,8 @@ fn notch_fill() -> Color32 {
 /// A notch: `body` and the curve where it meets the window's top edge, beside it.
 fn paint_notch(painter: &egui::Painter, body: Rect, side: Side, fill: Color32) {
     let corner = match side {
-        Side::End => egui::CornerRadius { sw: NOTCH_CURVE as u8, ..Default::default() },
-        Side::Start => egui::CornerRadius { se: NOTCH_CURVE as u8, ..Default::default() },
+        Side::End => egui::CornerRadius { sw: notch_curve(), ..Default::default() },
+        Side::Start => egui::CornerRadius { se: notch_curve(), ..Default::default() },
     };
     painter.rect_filled(body, corner, fill);
     // The curve: the corner between the notch's side and the window's top, less a
@@ -400,10 +406,13 @@ pub fn left_gap(ctx: &egui::Context, row: Rect, normal: f32) -> f32 {
     }
 }
 
-/// How far down the sidebar's content starts so the traffic lights have the top row to
-/// themselves: they and the sidebar's menu button and logo don't fit side by side.
-pub fn below_lights(ctx: &egui::Context) -> f32 {
-    if lights_rect(ctx).is_some() { HEIGHT } else { 0.0 }
+#[cfg(target_os = "macos")]
+pub fn sidebar_button_rect(ctx: &egui::Context, open_right: f32, back: Rect, collapse: f32) -> Rect {
+    let size = egui::lerp(SIDEBAR_BUTTON_SIZE..=back.height(), collapse);
+    // Stay at the expanded sidebar's trailing edge until Back needs that space.
+    let right = (open_right - SIDEBAR_BUTTON_INSET).min(back.left() - 4.0);
+    let y = egui::lerp(ctx.content_rect().top() + HEIGHT / 2.0..=back.center().y, collapse);
+    Rect::from_center_size(pos2(right - size / 2.0, y), egui::Vec2::splat(size))
 }
 
 /// Once a frame, before drawing: macOS keeps the traffic lights on the app's top row, and
@@ -559,7 +568,7 @@ pub fn window_buttons(ctx: &egui::Context) {
             let snap = if kind.maximizes() { snap(ui, if max { hit } else { hit.with_min_y(screen.top() + EDGE) }) } else { Snap::default() };
             paint_button(ui, r, kind, &resp, snap, false);
             if resp.has_focus() {
-                ui.painter().rect_stroke(r, 7.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r, button_radius(), Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
             }
             if resp.clicked() || snap.clicked {
                 ctx.send_viewport_cmd(kind.command());
@@ -652,7 +661,7 @@ fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response, snap: Snap,
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || snap.hovered, 0.1);
     let down = resp.is_pointer_button_down_on() || snap.down;
     let p = ui.painter();
-    let radius = if classic { 0.0 } else { 7.0 };
+    let radius = if classic { 0.0 } else { button_radius() };
     let fg = if kind == Kind::Close {
         // Windows' own close red, and a darker one while held.
         let red = match (classic, down) {
@@ -768,29 +777,54 @@ fn edges(ctx: &egui::Context, sides_only: bool) {
 /// opaque, so it never shows. Anything else winit decides (the work area when maximized)
 /// stays as it is.
 ///
-/// `gl_vendor` is the OpenGL driver's vendor, when OpenGL draws: see [`drop_caption`].
+/// `gl_vendor` is the OpenGL driver's vendor, when OpenGL draws: see [`strip`].
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
     #[cfg(windows)]
     if custom() {
-        frame::init(hwnd, drop_caption(gl_vendor, std::env::var("YTM_DROP_CAPTION").ok().as_deref()));
+        let var = |name| std::env::var(name).ok();
+        frame::init(hwnd, strip(gl_vendor, var("YTM_DROP_CAPTION").as_deref(), frame::windhawk(), var("YTM_CAPTION_FIX").as_deref()));
     }
 }
 
-/// Whether the frameless window goes without the caption style too (#196). winit keeps
-/// it (for snapping and the minimize and maximize animations) though the window shows
-/// no caption. Intel's OpenGL drivers for older chips (HD 5500) then put the picture
-/// where a captioned window's drawable area would start, a caption's height lower than
-/// the window's, while the pointer lands where it should. Full screen, which drops the
-/// style, and the system title bar, whose drawable area does start below a caption,
-/// show it in place. Dropping the style costs only those animations, so it's for
-/// Intel's OpenGL alone. `YTM_DROP_CAPTION=1` drops it anywhere, `=0` keeps it.
+/// A style winit keeps on the frameless window though it shows no caption, which the
+/// window goes without: see [`strip`].
 #[cfg_attr(not(windows), allow(dead_code))]
-fn drop_caption(gl_vendor: Option<&str>, forced: Option<&str>) -> bool {
-    match forced {
-        Some("1") => true,
-        Some("0") => false,
-        _ => gl_vendor.is_some_and(|v| v.to_ascii_lowercase().contains("intel")),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Strip {
+    Nothing,
+    Caption,
+    SystemMenu,
+}
+
+/// Which style the frameless window goes without.
+///
+/// The caption (#196). winit keeps it (for snapping and the minimize and maximize
+/// animations) though the window shows no caption. Intel's OpenGL drivers for older chips
+/// (HD 5500) then put the picture where a captioned window's drawable area would start,
+/// a caption's height lower than the window's, while the pointer lands where it should.
+/// Full screen, which drops the style, and the system title bar, whose drawable area does
+/// start below a caption, show it in place. Dropping the style costs only those
+/// animations, so it's for Intel's OpenGL and Windhawk alone. `YTM_DROP_CAPTION=1` drops
+/// it anywhere, `=0` keeps it.
+///
+/// Windhawk's Mica and translucency mods extend the window's frame over all of it, and
+/// Windows then draws its own minimize, maximize and close buttons over the app's. It
+/// draws none on a window without the caption or the system menu style. Windows can't
+/// say whether something else extended the frame, so `windhawk` is whether a Windhawk mod
+/// is in the process. `YTM_CAPTION_FIX` tries the ways out anywhere: `caption` drops the
+/// caption (as with Windhawk), `menu` the system menu instead (the animations stay, the
+/// Alt+Space menu goes), `off` neither for Windhawk. `YTM_DROP_CAPTION=0` keeps the caption
+/// whatever this says, while `menu` keeps it anyway.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip(gl_vendor: Option<&str>, forced: Option<&str>, windhawk: bool, fix: Option<&str>) -> Strip {
+    match (fix, forced) {
+        (Some("menu"), _) => Strip::SystemMenu,
+        (_, Some("0")) => Strip::Nothing,
+        (Some("caption"), _) | (_, Some("1")) => Strip::Caption,
+        _ if windhawk && fix != Some("off") => Strip::Caption,
+        _ if gl_vendor.is_some_and(|v| v.to_ascii_lowercase().contains("intel")) => Strip::Caption,
+        _ => Strip::Nothing,
     }
 }
 
@@ -804,11 +838,14 @@ pub fn set_view(ns_view: *mut std::ffi::c_void) {
 mod mac {
     use std::sync::atomic::{AtomicPtr, Ordering};
 
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
-    use objc2_foundation::{NSPoint, NSString, NSUserDefaults};
+    use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, Message};
+    use objc2::runtime::{AnyClass, NSObjectProtocol};
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
+    use objc2_foundation::{NSClassFromString, NSPoint, NSProcessInfo, NSString, NSUserDefaults};
 
     static VIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
 
     pub fn init(ns_view: *mut std::ffi::c_void) {
         VIEW.store(ns_view, Ordering::Relaxed);
@@ -839,6 +876,7 @@ mod mac {
             set_mask(&window, mask & !NSWindowStyleMask::FullSizeContentView);
             window.setTitlebarAppearsTransparent(false);
             window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+            window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::Automatic);
             return true;
         }
         if !mask.contains(NSWindowStyleMask::FullSizeContentView) {
@@ -850,12 +888,15 @@ mod mac {
             window.setTitlebarAppearsTransparent(true);
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         }
+        // Older macOS draws a line under the strip of its own (#655).
+        if macos_major() < 26 && window.titlebarSeparatorStyle() != NSTitlebarSeparatorStyle::None {
+            window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+        }
         let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else { return false };
-        // The buttons' bar and what holds it, moved as one: the buttons' highlight while
-        // the pointer is over them moves with them. Moving the buttons inside it left
-        // that where it was (winit#4466).
+        // The lights' widget, the buttons' bar, what holds the bar, and what holds that.
         // SAFETY: AppKit's own views, kept alive by the window for as long as this runs.
-        let Some(holder) = (unsafe { close.superview() }).and_then(|bar| unsafe { bar.superview() }) else { return false };
+        let Some(bar) = (unsafe { close.superview() }) else { return false };
+        let Some(holder) = (unsafe { bar.superview() }) else { return false };
         let Some(frame_view) = (unsafe { holder.superview() }) else { return false };
         // In the window's own coordinates: from its bottom left, up.
         let at = close.convertRect_toView(close.bounds(), None);
@@ -865,10 +906,107 @@ mod mac {
         if dx.abs() < 0.5 && down.abs() < 0.5 {
             return false;
         }
-        let o = holder.frame().origin;
-        let dy = if frame_view.isFlipped() { down } else { -down };
-        holder.setFrameOrigin(NSPoint::new(o.x + dx, o.y + dy));
+        if macos_major() >= 26 {
+            // Tahoe's lights are SwiftUI-hosted views that draw their own highlight, so
+            // each widget moves on its own, within the bar (see `move_lights`): what the
+            // older move displaced here was the whole chrome, the strip included, which
+            // ended up inside the window — the window's top edge showing above it as a
+            // dark gap, and the strip's own top edge reading as the bright hairline
+            // through the app's top row (#383).
+            return move_lights(&holder, dx, down);
+        }
+        // Older macOS keeps the buttons in their bar. The container holding the bar stays
+        // pinned to the window's top edge and is made as tall as the lights need to sit at
+        // `center_y`, and the buttons move within it. Moving the container down into the
+        // window instead showed its top edge as a bright hairline with a gap above it
+        // (#655, the same as #383 on Tahoe). Where the pointer highlights the buttons may
+        // still follow their default spot (winit#4466).
+        let mut buttons = vec![close.clone()];
+        buttons.extend([NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton].into_iter().filter_map(|b| window.standardWindowButton(b)));
+        let flipped = frame_view.isFlipped();
+        let bar_height = (center_y * 2.0).max(close.frame().size.height);
+        let mut rect = holder.frame();
+        rect.size.height = bar_height;
+        rect.origin.y = if flipped { 0.0 } else { height - bar_height };
+        holder.setFrame(rect);
+        let mut inner = bar.frame();
+        inner.origin.y = 0.0;
+        inner.size.height = bar_height;
+        bar.setFrame(inner);
+        for button in &buttons {
+            let f = button.frame();
+            // Down counts from the top; the frame's y runs whichever way the bar's own
+            // coordinates do.
+            let top = center_y - f.size.height / 2.0;
+            let y = if bar.isFlipped() { top } else { bar_height - f.size.height - top };
+            button.setFrameOrigin(NSPoint::new(f.origin.x + dx, y));
+        }
         true
+    }
+
+    /// The macOS major version, e.g. 26 on Tahoe.
+    fn macos_major() -> isize {
+        NSProcessInfo::processInfo().operatingSystemVersion().majorVersion
+    }
+
+    /// Move the traffic lights themselves: the close, minimize and zoom widget views,
+    /// each by (`dx`, `down`) — `down` towards the window's bottom — inside the bar
+    /// that holds them. The bar and the container above it stay at the window's top
+    /// edge, where macOS laid them out: moving the whole chrome displaced the strip
+    /// into the window, leaving the window's top edge showing, and the strip's own
+    /// top read as the bright hairline there (#383). All three move or none do: with
+    /// one missing they'd never line up, so the others would move again on every sync.
+    /// Whether they moved.
+    fn move_lights(holder: &NSView, dx: f64, down: f64) -> bool {
+        let names = ["_NSThemeCloseWidget", "_NSThemeWidget", "_NSThemeZoomWidget"];
+        let classes: Vec<&AnyClass> = names.iter().filter_map(|name| NSClassFromString(&NSString::from_str(name))).collect();
+        let mut widgets = Vec::new();
+        let lights = match classes[..] {
+            [close, mini, zoom] => {
+                find_lights(holder, &classes, &mut widgets);
+                let pick = |f: &dyn Fn(&NSView) -> bool| widgets.iter().find(|w| f(w));
+                // Minimize's class may be the other two's superclass: it's the one that's neither.
+                [
+                    pick(&|w| w.isKindOfClass(close)),
+                    pick(&|w| w.isKindOfClass(mini) && !w.isKindOfClass(close) && !w.isKindOfClass(zoom)),
+                    pick(&|w| w.isKindOfClass(zoom)),
+                ]
+            }
+            _ => [None; 3],
+        };
+        let [Some(close), Some(mini), Some(zoom)] = lights else {
+            // Once: a macOS that renamed these classes must not spam the log on every sync while mispositioned.
+            WARN_ONCE.call_once(|| log::warn!("title bar: the traffic lights weren't all found, so they stay where macOS put them"));
+            return false;
+        };
+        for light in [close, mini, zoom] {
+            move_light(light, dx, down);
+        }
+        true
+    }
+
+    /// The traffic lights' widgets at or below `view`, the outermost match only: a view
+    /// inside a widget that matches too (one of its own hosted views) would move twice.
+    fn find_lights(view: &NSView, classes: &[&AnyClass], out: &mut Vec<Retained<NSView>>) {
+        if classes.iter().any(|class| view.isKindOfClass(class)) {
+            out.push(view.retain());
+            return;
+        }
+        for sub in view.subviews().iter() {
+            find_lights(&sub, classes, out);
+        }
+    }
+
+    fn move_light(view: &NSView, dx: f64, down: f64) {
+        // SAFETY: AppKit's own views, kept alive by the window for as long as this runs.
+        let Some(bar) = (unsafe { view.superview() }) else { return };
+        let f = view.frame();
+        // Down counts from the top, but the frame's y runs whichever way the bar's own
+        // coordinates do.
+        let h = bar.frame().size.height;
+        let top = if bar.isFlipped() { f.origin.y } else { h - f.origin.y - f.size.height } + down;
+        let y = if bar.isFlipped() { top } else { h - f.size.height - top };
+        view.setFrameOrigin(NSPoint::new(f.origin.x + dx, y));
     }
 
     /// Change the window's style, the app's area kept the size it was: the strip coming
@@ -913,7 +1051,7 @@ mod mac {
 #[cfg(windows)]
 mod frame {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
@@ -921,6 +1059,7 @@ mod frame {
         BLACK_BRUSH, ClientToScreen, FillRect, GetMonitorInfoW, GetStockObject, GetWindowDC, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC,
         ScreenToClient,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -928,11 +1067,21 @@ mod frame {
         GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTMAXBUTTON, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SetWindowLongW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
         WM_CANCELMODE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WINDOWPOS,
-        WS_CAPTION,
+        WS_CAPTION, WS_SYSMENU,
     };
+    use windows::core::w;
 
-    /// See `super::drop_caption`.
-    static NO_CAPTION: AtomicBool = AtomicBool::new(false);
+    use super::Strip;
+
+    /// The style the window goes without (`super::strip`), or 0.
+    static STRIPPED: AtomicU32 = AtomicU32::new(0);
+
+    /// Whether a Windhawk mod is in the process. Windhawk loads its engine into every
+    /// program, mods or not, but only a mod brings its C++ library, `libc++.whl`.
+    pub fn windhawk() -> bool {
+        // SAFETY: only asks whether a module is loaded, by a name that's a string constant.
+        unsafe { GetModuleHandleW(w!("libc++.whl")).is_ok() }
+    }
 
     /// Windows 11, whose snap layouts show over the area a window says is its maximize
     /// button. Windows 10 has none, and its window is left as it was.
@@ -953,9 +1102,14 @@ mod frame {
 
     static SNAP: Mutex<SnapButton> = Mutex::new(SnapButton { rect: None, drawn: false, hovered: false, down: false, clicked: false, ctx: None });
 
-    pub fn init(hwnd: *mut std::ffi::c_void, no_caption: bool) {
+    pub(super) fn init(hwnd: *mut std::ffi::c_void, strip: Strip) {
         let hwnd = HWND(hwnd);
-        NO_CAPTION.store(no_caption, Ordering::Relaxed);
+        let style = match strip {
+            Strip::Nothing => 0,
+            Strip::Caption => WS_CAPTION.0,
+            Strip::SystemMenu => WS_SYSMENU.0,
+        };
+        STRIPPED.store(style, Ordering::Relaxed);
         SNAP_LAYOUTS.store(crate::backdrop::windows_build().is_some_and(|build| build >= 22000), Ordering::Relaxed);
         // SAFETY: the app's own window, on the thread that made it (still hidden: eframe
         // shows it after the first frame); the subclass lives as long as the window.
@@ -965,10 +1119,10 @@ mod frame {
                 return;
             }
             let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 });
-            if no_caption {
+            if style != 0 {
                 // The subclass keeps it off when winit sets the style again.
-                log::info!("title bar: window without the caption style");
-                SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(WS_CAPTION.0 as i32));
+                log::info!("title bar: window without the {strip:?} style");
+                SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(style as i32));
             }
             // Have Windows ask for the window's areas again.
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1099,12 +1253,13 @@ mod frame {
             {
                 return result;
             }
-            if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 && NO_CAPTION.load(Ordering::Relaxed) {
-                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
+            let stripped = STRIPPED.load(Ordering::Relaxed);
+            if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 {
+                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !stripped;
             }
             // Without the caption style, as GLFW's frameless windows (#196): maximized to
             // the work area, and no old-style title bar drawn on activation or a new title.
-            if NO_CAPTION.load(Ordering::Relaxed) {
+            if stripped == WS_CAPTION.0 {
                 if msg == WM_GETMINMAXINFO {
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                     to_work_area(hwnd, &mut *(lparam.0 as *mut MINMAXINFO));
@@ -1283,13 +1438,29 @@ mod tests {
 
     #[test]
     fn only_intel_opengl_drops_the_caption_style_unless_forced() {
-        use super::drop_caption;
+        use super::{Strip, strip};
+        let drop_caption = |vendor, forced| strip(vendor, forced, false, None) == Strip::Caption;
         assert!(drop_caption(Some("Intel"), None));
         assert!(!drop_caption(Some("NVIDIA Corporation"), None));
         assert!(!drop_caption(None, None));
         assert!(drop_caption(None, Some("1")));
         assert!(!drop_caption(Some("Intel"), Some("0")));
         assert!(!drop_caption(Some("ATI Technologies Inc."), Some("")));
+    }
+
+    /// Windhawk's frame mods draw Windows' own buttons over the app's unless a style goes.
+    #[test]
+    fn windhawk_drops_the_caption_and_the_fix_can_be_tried_anywhere() {
+        use super::{Strip, strip};
+        assert_eq!(strip(None, None, true, None), Strip::Caption);
+        assert_eq!(strip(None, None, true, Some("off")), Strip::Nothing);
+        assert_eq!(strip(Some("Intel"), None, true, Some("off")), Strip::Caption);
+        assert_eq!(strip(None, Some("0"), true, None), Strip::Nothing);
+        assert_eq!(strip(None, None, false, Some("menu")), Strip::SystemMenu);
+        assert_eq!(strip(None, None, false, Some("caption")), Strip::Caption);
+        assert_eq!(strip(None, None, false, Some("typo")), Strip::Nothing);
+        assert_eq!(strip(None, Some("0"), false, Some("caption")), Strip::Nothing);
+        assert_eq!(strip(None, Some("0"), false, Some("menu")), Strip::SystemMenu);
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! Discord, Last.fm, ListenBrainz, remote control, the system media controls, the app icon, updates and the tray.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -217,6 +216,10 @@ impl App {
                 Err(e) => self.toast(crate::tr!("backend-error", operation = "Last.fm", error = e.to_string())),
             }
         }
+        // Wait until the window shows, so the notice isn't spent in the tray.
+        if !self.window_hidden && crate::lastfm::take_revoked() && self.lastfm_user.take().is_some() {
+            self.toast(crate::tr!("settings-lastfm-signed-out"));
+        }
         let result = self.listenbrainz_result.lock().unwrap().take();
         if let Some(r) = result {
             match r {
@@ -260,8 +263,11 @@ impl App {
             video_id: t.id.clone(),
         };
         let http = self.backend.http();
+        let due = dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240));
         if self.scrobble.is_none_or(|(g, _)| g != self.generation) {
-            self.scrobble = Some((self.generation, false));
+            // A play that starts past the mark (last session's song picked up, a long track
+            // where it was left) was counted when it got there before.
+            self.scrobble = Some((self.generation, due));
             if lastfm {
                 self.backend.spawn(crate::lastfm::now_playing(&http, &play));
             }
@@ -270,7 +276,7 @@ impl App {
             }
             return;
         }
-        if dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240)) && self.scrobble.is_some_and(|(_, done)| !done) {
+        if due && self.scrobble.is_some_and(|(_, done)| !done) {
             self.scrobble = Some((self.generation, true));
             if lastfm {
                 self.backend.spawn(crate::lastfm::scrobble(&http, play));
@@ -302,15 +308,15 @@ impl App {
         }
     }
 
-    /// Check the pasted token with ListenBrainz, then keep it.
+    /// Check the pasted token with the typed server (ListenBrainz when empty), then keep it.
     pub(super) fn listenbrainz_connect(&mut self) {
         if self.listenbrainz_busy.swap(true, Ordering::Relaxed) {
             return;
         }
-        let token = self.listenbrainz_token.trim().to_owned();
+        let (server, token) = (self.listenbrainz_server.trim().to_owned(), self.listenbrainz_token.trim().to_owned());
         let (busy, result, http, backend) = (self.listenbrainz_busy.clone(), self.listenbrainz_result.clone(), self.backend.http(), self.backend.clone());
         self.backend.spawn(async move {
-            let r = crate::listenbrainz::connect(&http, &token).await.map_err(|e| format!("{e:#}"));
+            let r = crate::listenbrainz::connect(&http, &server, &token).await.map_err(|e| format!("{e:#}"));
             *result.lock().unwrap() = Some(r);
             busy.store(false, Ordering::Relaxed);
             backend.wake();
@@ -337,7 +343,14 @@ impl App {
             if cfg!(windows) {
                 crate::appicon::set_window_icon(v);
             } else if let Some(icon) = v.icon_data() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+                // winit ignores the window icon on macOS; the Dock takes the application's.
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = ctx;
+                    crate::dock_icon::set(&icon);
+                }
+                #[cfg(not(target_os = "macos"))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
             }
             crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         }
@@ -373,7 +386,7 @@ impl App {
                 self.update_announced = true;
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
             }
-            // A packaged copy (.deb, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
+            // A packaged copy (.deb, .rpm, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
             State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
                 self.update_announced = true;
                 self.update_seen = Some(version.clone());
@@ -513,10 +526,7 @@ impl App {
                 crate::tray::Cmd::Click if !self.tray_click_plays => show(self),
                 // Playing or pausing waits to see it isn't a double-click, which shows the window.
                 crate::tray::Cmd::Click if self.tray_click.take().is_some() => show(self),
-                crate::tray::Cmd::Click => {
-                    self.tray_click = Some(std::time::Instant::now());
-                    ctx.request_repaint_after(crate::tray::double_click_time());
-                }
+                crate::tray::Cmd::Click => self.tray_click = Some(std::time::Instant::now()),
                 crate::tray::Cmd::Toggle if shown(self) => hide(self),
                 crate::tray::Cmd::Toggle => show(self),
                 // As the media keys do.
@@ -527,7 +537,7 @@ impl App {
                 crate::tray::Cmd::Quit => self.quit(ctx),
             }
         }
-        if self.tray_click.is_some_and(|at| at.elapsed() >= crate::tray::double_click_time()) {
+        if self.tray_click.is_some_and(|at| tray_click_due(ctx, at, crate::tray::double_click_time())) {
             self.tray_click = None;
             if self.queue.index.is_some() {
                 self.toggle();
@@ -625,9 +635,58 @@ fn file_safe(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
 }
 
+/// Whether a tray click made `at` has waited out `wait` (the double-click time). Until
+/// then it asks for a repaint when it will have, on every pass: one asked for in the pass
+/// the tray's wake runs gets lost, as egui only passes on a delay shorter than the one
+/// already due, and a paused app in the tray has nothing else to wake it (#661).
+fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::Duration) -> bool {
+    let left = wait.saturating_sub(at.elapsed());
+    if !left.is_zero() {
+        ctx.request_repaint_after(left);
+    }
+    left.is_zero()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The repaint delays egui asks the window for after the tray's wake, once an idle app
+    /// (paused, in the tray) runs `pass` in the pass that sees the click and the ones after.
+    fn asked_after_tray_wake(pass: impl Fn(&egui::Context, usize)) -> Vec<std::time::Duration> {
+        use std::sync::{Arc, Mutex};
+        let ctx = egui::Context::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        ctx.set_request_repaint_callback(move |info| a.lock().unwrap().push(info.delay));
+        let run = |n| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| pass(ui.ctx(), n));
+            out.textures_delta.clear();
+        };
+        // Settle until nothing asks for a repaint any more.
+        for _ in 0..20 {
+            asked.lock().unwrap().clear();
+            run(usize::MAX);
+            if asked.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert!(asked.lock().unwrap().is_empty(), "never idle");
+        ctx.request_repaint();
+        for n in 0..3 {
+            run(n);
+        }
+        asked.lock().unwrap().clone()
+    }
+
+    /// A tray click waits out the double-click time before it plays or pauses, and the
+    /// app has to be woken then even when nothing else repaints (paused, in the tray) (#661).
+    #[test]
+    fn a_waiting_tray_click_wakes_the_app_when_it_is_due() {
+        let (at, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
+        let asked = asked_after_tray_wake(|ctx, n| assert!(n == usize::MAX || !tray_click_due(ctx, at, wait)));
+        assert!(asked.iter().any(|d| !d.is_zero() && *d <= wait), "asked: {asked:?}");
+    }
 
     #[test]
     fn window_title_is_the_song() {
