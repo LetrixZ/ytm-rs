@@ -113,6 +113,29 @@ pub fn save(data_dir: &Path, id: &str) {
     }
 }
 
+static KEEP_SYSTEM_ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether keeping the system's own app icon is saved (defaults to `false`).
+pub fn load_keep_system(data_dir: &Path) -> bool {
+    matches!(std::fs::read_to_string(data_dir.join("keep_system_icon")).unwrap_or_default().trim(), "1" | "true")
+}
+
+pub fn save_keep_system(data_dir: &Path, keep: bool) -> std::io::Result<()> {
+    std::fs::write(data_dir.join("keep_system_icon"), if keep { "1" } else { "0" })
+}
+
+/// Latch whether this run keeps the system app icon before the window is created.
+pub fn init_keep_system(data_dir: &Path) -> bool {
+    let keep = load_keep_system(data_dir);
+    let _ = KEEP_SYSTEM_ACTIVE.set(keep);
+    keep
+}
+
+/// Whether this run started with system icon preservation enabled.
+pub fn keep_system_active() -> bool {
+    *KEEP_SYSTEM_ACTIVE.get_or_init(|| false)
+}
+
 /// Show `v` on the window: its title bar (small icon) and taskbar button (big icon).
 /// egui's icon command only sets the small one, so the taskbar kept the old icon.
 #[cfg_attr(not(windows), allow(unused_variables))]
@@ -734,5 +757,20 @@ mod tests {
         assert_eq!(w(v.png(50)), 64);
         assert_eq!(w(v.png(300)), 256);
         assert_eq!(get("nonsense").id, CLASSIC);
+    }
+
+    #[test]
+    fn keep_system_defaults_to_false_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-appicon-keep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!load_keep_system(&dir));
+        save_keep_system(&dir, true).unwrap();
+        assert!(load_keep_system(&dir));
+        save_keep_system(&dir, false).unwrap();
+        assert!(!load_keep_system(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

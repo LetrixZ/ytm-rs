@@ -23,6 +23,7 @@ mod canvas;
 mod deeplink;
 mod destination;
 mod discord;
+mod dock;
 mod downloads;
 mod hotkeys;
 mod images;
@@ -141,6 +142,14 @@ fn main() -> eframe::Result {
     // taskbar, so automated test runs don't pop up over whatever the user is doing.
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
+    let keep_system_icon = appicon::init_keep_system(&data_dir());
+    let viewport_icon = if keep_system_icon {
+        // Empty IconData tells eframe and egui-winit not to override the OS/bundle icon
+        // (omitting with_icon would fall back to eframe's built-in default icon).
+        egui::IconData::default()
+    } else {
+        appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons are valid PNGs")
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("YT Music")
         .with_app_id("ytm-rs")
@@ -154,7 +163,7 @@ fn main() -> eframe::Result {
         .with_fullsize_content_view(ui::titlebar_inset())
         .with_titlebar_shown(!ui::titlebar_inset())
         .with_title_shown(!ui::titlebar_inset())
-        .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons are valid PNGs"));
+        .with_icon(viewport_icon);
     if background {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }
@@ -226,6 +235,8 @@ fn main() -> eframe::Result {
 
             // Jam links from later launches arrive over a pipe (first instance only).
             deeplink::listen(wake);
+            // macOS: a click on the Dock icon asks for the window, also after × hid it there.
+            dock::install(wake);
             // Before the first frame, which then draws in the desktop's light or dark style.
             #[cfg(target_os = "linux")]
             theme::follow_system_scheme(wake);
@@ -288,13 +299,16 @@ fn main() -> eframe::Result {
                 ui::set_mini_hwnd(h);
                 backdrop::prepare(h);
                 // eframe sets only the small icon; the taskbar button wants the big one.
-                appicon::set_window_icon(appicon::get(appicon::load(backend.data_dir())));
+                if !appicon::keep_system_active() {
+                    appicon::set_window_icon(appicon::get(appicon::load(backend.data_dir())));
+                }
             }
             #[cfg(target_os = "macos")]
             if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(cc)
                 && let raw_window_handle::RawWindowHandle::AppKit(h) = h.as_raw()
             {
                 ui::set_titlebar_view(h.ns_view.as_ptr());
+                fullscreen::set_ns_view(h.ns_view.as_ptr());
             }
             let media = media::Media::new(hwnd(cc), media_tx, media::Direct::new(audio.clone()), wake);
 

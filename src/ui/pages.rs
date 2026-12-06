@@ -2100,6 +2100,9 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if opengl && crate::backdrop::supported() && crate::backdrop::load(dir) != crate::backdrop::active() {
         why.push(tr!("settings-window-material-restart-desc"));
     }
+    if app.keep_system_icon != crate::appicon::keep_system_active() {
+        why.push(tr!("settings-app-icon-keep-system-restart-desc"));
+    }
     if app.proxy_saved != *crate::proxy::active() {
         why.push(tr!("settings-proxy-restart-desc"));
     }
@@ -3286,21 +3289,26 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
-        // Linux tray icons only open their menu on click.
-        let how = if cfg!(target_os = "linux") {
+        // Linux tray icons only open their menu on click. macOS goes by the Dock.
+        let how = if crate::dock::DOCK_ONLY {
+            tr!("settings-close-to-tray-desc-dock")
+        } else if cfg!(target_os = "linux") {
             tr!("settings-close-to-tray-desc-linux")
         } else {
             tr!("settings-close-to-tray-desc")
         };
-        setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
-            toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
+        let label = if crate::dock::DOCK_ONLY { tr!("settings-close-to-tray-dock") } else { tr!("settings-close-to-tray") };
+        // The other system's name for it finds it too, so looking for "tray" works here.
+        setting_row_find(ui, label, Some(how), tr!("settings-close-to-tray"), |ui| {
+            toggle(ui, &mut app.close_to_tray, label);
         });
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
         }
-        // Linux tray icons can't tell a click from a menu request.
-        if app.close_to_tray && !cfg!(target_os = "linux") {
+        // A tray icon's click, on the systems that have one. Linux tray icons can't tell
+        // a click from a menu request, and the macOS Dock's is the app's own.
+        if app.close_to_tray && !cfg!(target_os = "linux") && !crate::dock::DOCK_ONLY {
             divider(ui);
             setting_row(ui, tr!("settings-tray-click-plays"), Some(tr!("settings-tray-click-plays-desc")), |ui| {
                 toggle(ui, &mut app.tray_click_plays, tr!("settings-tray-click-plays"));
@@ -3313,9 +3321,11 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 Start::Off => tr!("settings-autostart-off"),
                 Start::Window => tr!("settings-autostart-window"),
                 Start::Minimized => tr!("settings-autostart-minimized"),
+                Start::Tray if crate::dock::DOCK_ONLY => tr!("settings-autostart-tray-dock"),
                 Start::Tray => tr!("settings-autostart-tray"),
             };
-            setting_row(ui, tr!("settings-autostart"), Some(tr!("settings-autostart-desc")), |ui| {
+            let desc = if crate::dock::DOCK_ONLY { tr!("settings-autostart-desc-dock") } else { tr!("settings-autostart-desc") };
+            setting_row(ui, tr!("settings-autostart"), Some(desc), |ui| {
                 let btn = dropdown_button(ui, label(app.autostart), 200.0, tr!("settings-autostart"));
                 widgets::menu_popup(&btn).show(|ui| {
                     widgets::menu_body(ui, 200.0);
@@ -3505,6 +3515,15 @@ fn settings_app_icon(app: &mut App, ui: &mut Ui) {
         (tr!("settings-app-icon-note"), " A pinned taskbar icon can take a moment to catch up.")
     };
     settings_section(ui, tr!("settings-app-icon"), Some(crate::appicon::get(app.app_icon).name()), Some(&format!("{what}.{more}")), |ui| {
+        let keep_label = tr!("settings-app-icon-keep-system");
+        setting_row(ui, keep_label, Some(tr!("settings-app-icon-keep-system-desc")), |ui| {
+            if toggle(ui, &mut app.keep_system_icon, keep_label).changed()
+                && let Err(e) = crate::appicon::save_keep_system(app.backend.data_dir(), app.keep_system_icon)
+            {
+                log::warn!("app icon: couldn't save keep system icon setting: {e}");
+            }
+        });
+        divider(ui);
         if filter_show(ui, what) {
             ui.add_space(14.0);
             app_icons(app, ui);
@@ -3755,7 +3774,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
         // The row only senses hover, so it's no extra Tab stop: the pill is the one for
         // the keyboard and screen readers.
         let (mut copy, mut on_pill) = (false, false);
-        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
+        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), "", 210.0, |ui| {
             let p = pill(ui, tr!("settings-copy"), Some(icon::COPY), false);
             (copy, on_pill) = (p.clicked(), p.contains_pointer());
         });
@@ -4689,17 +4708,27 @@ pub(super) fn settings_section(ui: &mut Ui, title: &str, value: Option<&str>, no
 /// A settings row: title and description on the left, the control on the right. A search
 /// that doesn't find it leaves it out.
 pub(super) fn setting_row(ui: &mut Ui, title: &str, desc: Option<&str>, control: impl FnOnce(&mut Ui)) {
-    setting_row_wide(ui, title, desc, 210.0, control);
+    setting_row_find(ui, title, desc, "", control);
+}
+
+/// A settings row a search also finds by `also`, words it doesn't show: settings the app
+/// calls something else on another system, or by an older name.
+pub(super) fn setting_row_find(ui: &mut Ui, title: &str, desc: Option<&str>, also: &str, control: impl FnOnce(&mut Ui)) {
+    setting_row_wide_find(ui, title, desc, also, 210.0, control);
 }
 
 /// A settings row whose controls take `control_w` rather than one control's 210.
 pub(super) fn setting_row_wide(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) {
-    setting_row_response(ui, title, desc, control_w, control);
+    setting_row_wide_find(ui, title, desc, "", control_w, control);
+}
+
+fn setting_row_wide_find(ui: &mut Ui, title: &str, desc: Option<&str>, also: &str, control_w: f32, control: impl FnOnce(&mut Ui)) {
+    setting_row_response(ui, title, desc, also, control_w, control);
 }
 
 /// A settings row, and its hover response; `None` when a search leaves it out.
-fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
-    if !filter_show(ui, &format!("{title} {}", desc.unwrap_or_default())) {
+fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, also: &str, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
+    if !filter_show(ui, &format!("{title} {} {also}", desc.unwrap_or_default())) {
         return None;
     }
     let w = ui.available_width();
@@ -4970,6 +4999,11 @@ mod settings_search_tests {
     fn every_word_has_to_be_there_in_any_case() {
         assert!(words_match(&words("Close TRAY"), "Window", "Close to tray"));
         assert!(!words_match(&words("close discord"), "Window", "Close to tray"));
+        // Each system's own name for it is there to be found: on macOS the Dock, the
+        // tray everywhere else.
+        assert!(words_match(&words("dock"), "Window", "Close to the Dock"));
+        assert!(words_match(&words("close"), "Window", "Close to the Dock"));
+        assert!(!words_match(&words("close tray"), "Window", "Close to the Dock"));
     }
 
     #[test]

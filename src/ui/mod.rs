@@ -927,6 +927,8 @@ pub struct App {
     pub(super) disable_rtss: bool,
     /// Settings › App icon (`appicon::ALL` id).
     app_icon: &'static str,
+    /// Settings › App icon: keep the system/bundle/shortcut icon instead of overriding it.
+    pub(super) keep_system_icon: bool,
     /// The tray icon, while "Close to tray" is on.
     tray: Option<crate::tray::Tray>,
     /// The window's title as last set (`sync_title`).
@@ -992,12 +994,13 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
+        let keep_system_icon = crate::appicon::load_keep_system(backend.data_dir());
         let offline_playlist_scope = backend.playlist_cache_scope();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
         // Updates reinstall the shortcuts with the classic icon.
-        if app_icon != crate::appicon::CLASSIC {
+        if !keep_system_icon && app_icon != crate::appicon::CLASSIC {
             crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         }
         crate::downloads::init(
@@ -1206,6 +1209,7 @@ impl App {
             wgpu_renderer,
             disable_rtss,
             app_icon,
+            keep_system_icon,
             tray: None,
             window_title: "YT Music".to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
@@ -2422,7 +2426,10 @@ impl eframe::App for App {
             self.wheel.stop();
         }
         self.autoscroll.tell(ctx);
-        frame_pace(raw, std::mem::take(&mut self.full_rate_frame));
+        let self_driven = self.wheel.self_driven();
+        let full_rate = std::mem::take(&mut self.full_rate_frame)
+            || (!self_driven && (self.wheel.busy() || ctx.input(|i| i.is_scrolling())));
+        frame_pace(raw, full_rate, self_driven);
     }
 
     /// egui's memory is ~200 KB of scroll offsets and text cursors, written every 30 s
@@ -2616,10 +2623,10 @@ const SESSION_KEY: &str = "session";
 const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
 
 /// The pointer moving wakes a frame per event, up to the monitor's rate, and each of those
-/// asks for more: frames wait for 60 fps unless the listener is doing something that wants
-/// every frame (clicking, typing, scrolling, moving or resizing the window), or the lyrics
-/// run at the screen's rate.
-fn frame_pace(raw: &egui::RawInput, full_rate: bool) {
+/// asks for more: frames wait for the screen's rate (or 60 fps if unknown) unless the
+/// listener is doing something that wants every frame (clicking, typing, scrolling,
+/// moving or resizing the window), or the lyrics run at the screen's rate.
+fn frame_pace(raw: &egui::RawInput, full_rate: bool, self_driven: bool) {
     use egui::Event as E;
     struct State {
         last: Option<std::time::Instant>,
@@ -2632,8 +2639,13 @@ fn frame_pace(raw: &egui::RawInput, full_rate: bool) {
     let acting = full_rate
         || geometry_changed
         || mini::moving()
-        || raw.events.iter().any(|e| matches!(e, E::PointerButton { .. } | E::MouseWheel { .. } | E::Key { .. } | E::Text(_) | E::Ime(_) | E::Zoom(_) | E::Touch { .. }));
-    if !acting && let Some(wait) = state.last.and_then(|l| Duration::from_millis(16).checked_sub(l.elapsed())) {
+        || raw.events.iter().any(|e| match e {
+            E::MouseWheel { .. } => !self_driven,
+            E::PointerButton { .. } | E::Key { .. } | E::Text(_) | E::Ime(_) | E::Zoom(_) | E::Touch { .. } => true,
+            _ => false,
+        });
+    let floor = pace::gap().unwrap_or(Duration::from_millis(16));
+    if !acting && let Some(wait) = state.last.and_then(|l| floor.checked_sub(l.elapsed())) {
         std::thread::sleep(wait);
     }
     state.last = Some(std::time::Instant::now());

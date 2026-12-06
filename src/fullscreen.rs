@@ -14,6 +14,13 @@ pub fn set_hwnd(hwnd: *mut std::ffi::c_void) {
     imp::init(hwnd as usize);
 }
 
+/// The main window's NSView on macOS, from `main`.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn set_ns_view(ns_view: *mut std::ffi::c_void) {
+    #[cfg(target_os = "macos")]
+    mac::init(ns_view);
+}
+
 /// Enter or leave full screen. False when this platform (or a missing window handle)
 /// leaves it to winit.
 pub fn set(on: bool) -> bool {
@@ -39,7 +46,9 @@ pub fn work_area() -> Option<egui::Rect> {
 pub fn refresh_rate() -> Option<f64> {
     #[cfg(windows)]
     return imp::refresh_rate();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::refresh_rate();
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 
@@ -95,6 +104,36 @@ pub fn on_a_monitor(rect: egui::Rect) -> bool {
     {
         let _ = rect;
         true
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSScreen, NSView};
+
+    static VIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub fn init(ns_view: *mut std::ffi::c_void) {
+        VIEW.store(ns_view, Ordering::Relaxed);
+    }
+
+    pub fn refresh_rate() -> Option<f64> {
+        let mtm = MainThreadMarker::new()?;
+        let ptr = VIEW.load(Ordering::Relaxed);
+        let screen = (!ptr.is_null())
+            .then(|| {
+                // SAFETY: winit's view of the main window, alive as long as the app's loop,
+                // and queried on the main thread.
+                let view = unsafe { &*(ptr as *const NSView) };
+                view.window().and_then(|w| w.screen())
+            })
+            .flatten()
+            .or_else(|| NSScreen::mainScreen(mtm))?;
+        let hz = screen.maximumFramesPerSecond();
+        (hz > 0).then_some(hz as f64)
     }
 }
 

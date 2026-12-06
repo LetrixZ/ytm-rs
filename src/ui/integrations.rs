@@ -333,12 +333,14 @@ impl App {
         self.app_icon = id;
         let v = crate::appicon::get(id);
         crate::appicon::save(self.backend.data_dir(), id);
-        if cfg!(windows) {
-            crate::appicon::set_window_icon(v);
-        } else if let Some(icon) = v.icon_data() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+        if !self.keep_system_icon && !crate::appicon::keep_system_active() {
+            if cfg!(windows) {
+                crate::appicon::set_window_icon(v);
+            } else if let Some(icon) = v.icon_data() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+            }
+            crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         }
-        crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
         log::info!("app icon: {id}");
@@ -439,6 +441,9 @@ impl App {
     /// behind it. The icon brings the window back or quits. eframe keeps running
     /// `logic` while the window is hidden.
     ///
+    /// On macOS the Dock is that place already: there's no menu bar icon, and a click on
+    /// the Dock icon brings the hidden window back (see `dock`).
+    ///
     /// On Wayland a window can't hide itself, so × minimizes it instead. It can't
     /// bring itself back either: the compositor is only asked for attention, and the
     /// window counts as hidden until it has focus again.
@@ -446,7 +451,9 @@ impl App {
         // Turning the setting off and on again tries again after a failure.
         self.tray_failed &= self.close_to_tray;
         let want = self.close_to_tray && !self.exiting && !self.tray_failed;
-        if want && self.tray.is_none() {
+        // The Dock needs no icon of its own, and a click on it can't go wrong.
+        let want_icon = want && !crate::dock::DOCK_ONLY;
+        if want_icon && self.tray.is_none() {
             let c = ctx.clone();
             self.tray_error = None;
             match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint()) {
@@ -463,15 +470,16 @@ impl App {
                     }
                 }
             }
-        } else if !want && self.tray.is_some() {
+        } else if !want_icon && self.tray.is_some() {
             self.tray = None;
             if self.in_tray && !self.exiting {
                 self.show_window(ctx);
             }
         }
-        // A launch at sign-in: into the tray once it's there, else minimized.
+        // A launch at sign-in: into the tray (on macOS, the Dock) once it's there, else
+        // minimized.
         if let Some(start) = self.start_hidden.take() {
-            if start == crate::autostart::Start::Tray && self.tray.is_some() {
+            if start == crate::autostart::Start::Tray && (self.tray.is_some() || crate::dock::DOCK_ONLY) {
                 ctx.send_viewport_cmd(hide_command(is_wayland(frame)));
                 self.in_tray = true;
                 self.tray_left_focus = false;
@@ -479,7 +487,9 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        if self.tray.is_none() {
+        // × closes the app as it did without the setting, which is what the "off" state
+        // means; a macOS app with the setting on has no tray icon to get past this.
+        if !want {
             return;
         }
         let wayland = is_wayland(frame);

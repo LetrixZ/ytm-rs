@@ -20,7 +20,8 @@ struct Pace {
 
 /// Waits out the rest of the gap since the last frame. The gap is a little under one
 /// refresh, so a working vsync sets the pace and this never waits. Only where the app
-/// can ask the refresh rate (Windows); elsewhere a guess could hold back a faster screen.
+/// can ask the refresh rate (Windows and macOS); elsewhere a guess could hold back a faster
+/// screen.
 ///
 /// eframe has no hook after a frame is shown, so the wait comes after input is read:
 /// input that arrives meanwhile shows a frame later, about what vsync costs anyway.
@@ -65,6 +66,11 @@ pub(super) fn frame(ctx: &egui::Context) {
         p.frames = 0;
         p.worst = Duration::ZERO;
     }
+}
+
+/// The current frame pacing gap (just under one refresh on Windows/macOS, or 1/`YTM_FPS`).
+pub(super) fn gap() -> Option<Duration> {
+    STATE.lock().unwrap().as_ref().and_then(|p| p.gap)
 }
 
 /// Asks for the next frame `gap` after this one began. A delay given to egui counts from

@@ -522,6 +522,11 @@ impl App {
                     && i.events.iter().any(|e| matches!(e, egui::Event::Key { key: which, pressed: true, repeat: false, modifiers, .. } if *which == key &&!modifiers.ctrl && !modifiers.alt && !modifiers.command))
             };
             let ctrl = |key| !editing && i.modifiers.ctrl && i.key_pressed(key);
+            // Once per press, with Command (Ctrl on Windows and Linux), read off the key
+            // itself as Ctrl+K is: the modifier state can lag a frame just after focus.
+            let cmd = |key: egui::Key| {
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: which, pressed: true, repeat: false, modifiers, .. } if *which == key && modifiers.command))
+            };
             (
                 k(egui::Key::Space),
                 (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra1))
@@ -547,9 +552,14 @@ impl App {
                 i.modifiers.command && i.key_pressed(egui::Key::Q),
                 // The toast's Undo. With Shift it would be redo, which there isn't.
                 !editing && i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                // ⌘W, as × does. In a text box Ctrl+W deletes the word before the cursor on
+                // other systems, so there it stays the box's (on macOS ⌘W is the window's).
+                cmd(egui::Key::W) && (cfg!(target_os = "macos") || !typing),
+                // ⌘, opens Settings, as on a Mac.
+                cmd(egui::Key::Comma),
             )
         });
-        let (space, back, fwd, next, prev, lyr, queue, full, esc, vol_up, vol_down, mini, refresh, quit, undo) = i;
+        let (space, back, fwd, next, prev, lyr, queue, full, esc, vol_up, vol_down, mini, refresh, quit, undo, close, settings_key) = i;
         // ← and → seek, unless something on screen has them: a focused widget moves the
         // focus with them (or its cursor, in a text box), and a menu, a dialog or the
         // palette is in front of the player.
@@ -575,6 +585,14 @@ impl App {
         }
         if quit {
             self.quit(ctx);
+        }
+        // ⌘W is ×: to the tray (the Dock on macOS) while that's on, else closed for good.
+        if close && !self.exiting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // ⌘, is Settings, as on a Mac. Not over the palette or a dialog, which are in front.
+        if settings_key && !covered {
+            self.go(Page::Settings);
         }
         if mini {
             self.actions.push(Action::Mini(!self.mini.target()));

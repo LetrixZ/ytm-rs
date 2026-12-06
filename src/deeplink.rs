@@ -80,6 +80,12 @@ pub fn take_show() -> bool {
     SHOW.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Ask for the window from inside the app, as a later launch does: a click on the macOS
+/// Dock icon (see `dock`), for a window it hid there.
+pub fn request_show() {
+    SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A plain launch while another copy runs: bring that one's window up instead, so only
 /// one copy uses (and refreshes) the Google session. Two copies refreshing it apart
 /// leave one with old cookies, which Google treats as stolen and signs out. True if
