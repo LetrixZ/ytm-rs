@@ -17,7 +17,8 @@ pub fn set(icon: &egui::IconData) {
         return;
     };
     if let Some(image) = image(icon) {
-        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
+        // SAFETY: on the main thread (checked above), as AppKit requires.
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
     }
 }
 
