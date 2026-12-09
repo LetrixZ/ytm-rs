@@ -441,6 +441,7 @@ impl App {
                 self.dialog = Some(Dialog::SongInfo { track: t, credits });
             }
             Action::Description(title, text) => self.dialog = Some(Dialog::Description { title, text }),
+            Action::PreviewAlbumCover(thumbs) => self.dialog = Some(Dialog::AlbumCover(super::dialogs::AlbumCover::new(thumbs))),
             Action::DeleteUpload(t) => {
                 if let Some(entity) = crate::ytm::upload_entity(&t.id) {
                     self.dialog = Some(Dialog::ConfirmDeleteUpload { entity, title: t.title });
@@ -458,6 +459,7 @@ impl App {
                     self.backend.request(Req::SaveToLibrary { target, save });
                 }
             }
+            Action::SpeedDial(target, pin) => self.backend.request(Req::SpeedDial { target, pin }),
             Action::Subscribe(on) => {
                 if !self.logged_in {
                     self.toast(crate::tr!("status-sign-in-subscribe"));
@@ -679,14 +681,15 @@ impl App {
             let cmd = |key: egui::Key| {
                 i.events.iter().any(|e| matches!(e, egui::Event::Key { key: which, pressed: true, repeat: false, modifiers, .. } if *which == key && modifiers.command))
             };
+            let shift = |key| k(key) && i.modifiers.shift;
             (
                 k(egui::Key::Space),
                 (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra1))
                     || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
                 (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra2))
                     || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
-                ctrl(egui::Key::ArrowRight),
-                ctrl(egui::Key::ArrowLeft),
+                ctrl(egui::Key::ArrowRight) || shift(egui::Key::N),
+                ctrl(egui::Key::ArrowLeft) || shift(egui::Key::P),
                 k(egui::Key::L),
                 k(egui::Key::Q),
                 k(egui::Key::Plus),
