@@ -848,9 +848,25 @@ fn album_song(mut t: Track, thumbs: &[Thumb], artists: &[Link], album: &Link) ->
     }
     if t.artists.is_empty() {
         t.artists = artists.to_vec();
+    } else {
+        fill_artist_profiles(&mut t.artists, artists);
     }
     t.album.get_or_insert_with(|| album.clone());
     t
+}
+
+fn fill_artist_profiles(artists: &mut [Link], profiles: &[Link]) {
+    for artist in artists.iter_mut().filter(|artist| artist.id.is_none()) {
+        let name = artist.name.trim().to_lowercase();
+        let mut ids = profiles.iter()
+            .filter(|profile| profile.name.trim().to_lowercase() == name)
+            .filter_map(|profile| profile.id.as_ref());
+        if let Some(first) = ids.next()
+            && ids.all(|id| id == first)
+        {
+            artist.id = Some(first.clone());
+        }
+    }
 }
 
 /// A playlist (including mixes and Liked Music), with up to `limit` tracks (`None`: all of them).
@@ -948,7 +964,8 @@ fn parse_library_songs(v: &Value) -> (Collection, Option<String>) {
 /// Each page names the next, so they can only be read one after another.
 pub async fn playlist_more(api: &Api, token: &str, auth: bool) -> anyhow::Result<(Vec<Track>, Vec<Option<String>>, Option<String>)> {
     let v = api.call("browse", json!({ "continuation": token }), auth).await?;
-    Ok(playlist_continuation(&v))
+    // Taken for the end, a page of another shape would cut the list short.
+    playlist_continuation(&v).ok_or_else(|| anyhow::anyhow!("a playlist page with no songs list"))
 }
 
 /// The page, the next page's token, and the song count from the header.
@@ -1041,16 +1058,23 @@ fn owned(two: &Value) -> bool {
     !two["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"][0]["musicEditablePlaylistDetailHeaderRenderer"].is_null()
 }
 
-fn playlist_continuation(v: &Value) -> (Vec<Track>, Vec<Option<String>>, Option<String>) {
+/// A page of a list's songs: the songs, their entry ids, and the next page's token.
+type ListPage = (Vec<Track>, Vec<Option<String>>, Option<String>);
+
+/// A next page's songs; none when it isn't a page of songs.
+fn playlist_continuation(v: &Value) -> Option<ListPage> {
     let items = &v["onResponseReceivedActions"][0]["appendContinuationItemsAction"]["continuationItems"];
     if !items.is_null() {
-        return list_page(arr(items));
+        return Some(list_page(arr(items)));
     }
     let cont = &v["continuationContents"];
     // A podcast show's episodes continue as a plain shelf.
     let shelf = if cont["musicPlaylistShelfContinuation"].is_null() { &cont["musicShelfContinuation"] } else { &cont["musicPlaylistShelfContinuation"] };
+    if shelf.is_null() {
+        return None;
+    }
     let (tracks, ids, token) = list_page(arr(&shelf["contents"]));
-    (tracks, ids, token.or_else(|| continuation(shelf)))
+    Some((tracks, ids, token.or_else(|| continuation(shelf))))
 }
 
 /// Song rows, each one's playlist entry id (`setVideoId`, what removing it takes), and the
@@ -2958,7 +2982,10 @@ fn links(v: &Value) -> Vec<Link> {
 fn joins_names(all: &[Value], i: usize) -> bool {
     let linked = |j: usize| all.get(j).is_some_and(|r| !r["navigationEndpoint"].is_null());
     let text = all[i]["text"].as_str().unwrap_or_default();
-    !linked(i) && (!text.chars().any(char::is_alphanumeric) || i > 0 && linked(i - 1) && linked(i + 1))
+    // Italian album credits can send the final name as plain text, after a padded "e".
+    let italian = text.trim() == "e" && text.starts_with(char::is_whitespace) && text.ends_with(char::is_whitespace);
+    !linked(i) && (!text.chars().any(char::is_alphanumeric)
+        || i > 0 && (linked(i - 1) && linked(i + 1) || italian && i + 1 < all.len()))
 }
 
 fn ends_with_plays(s: &str) -> bool {
@@ -3380,8 +3407,10 @@ mod tests {
         assert_eq!(token.as_deref(), Some("next-page"));
         // The later pages continue as a playlist's do.
         let more = json!({"continuationContents": {"musicShelfContinuation": {"contents": [song]}}});
-        let (tracks, _, next) = playlist_continuation(&more);
+        let (tracks, _, next) = playlist_continuation(&more).unwrap();
         assert_eq!((tracks.len(), next), (1, None));
+        // A page of some other shape isn't taken for the end of the list.
+        assert!(playlist_continuation(&json!({"responseContext": {}})).is_none());
         // Nothing saved yet: a message where the shelf would be, and no songs.
         let (c, token) = parse_library_songs(&page(json!({"itemSectionRenderer": {"contents": [{"messageRenderer": {}}]}})));
         assert!(c.tracks.is_empty() && token.is_none());
@@ -3857,6 +3886,52 @@ mod tests {
             .map(|artist| (artist.name.as_str(), artist.id.as_deref()))
             .collect();
         assert_eq!(profiles, [("Lead", Some("UC_lead")), ("Guest", Some("UC_guest"))]);
+    }
+
+    #[test]
+    fn italian_album_credit_accepts_an_unlinked_guest_after_e() {
+        let mut item = album_row("song", "Collaboration", "MUSIC_VIDEO_TYPE_ATV");
+        let row = &mut item["musicResponsiveListItemRenderer"];
+        row["flexColumns"].as_array_mut().unwrap().push(json!({
+            "musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                {"text": "Lead", "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "UC_lead", "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+                    }
+                }}},
+                {"text": " e "},
+                {"text": "Guest"}
+            ]}}
+        }));
+        let mut track = list_item(row).unwrap();
+        assert_eq!(track.artist_line(), "Lead, Guest");
+        assert_eq!(track.artists[1].id, None);
+        let profile = |name: &str, id: &str| Link { name: name.into(), id: Some(id.into()) };
+        fill_artist_profiles(&mut track.artists, &[profile("Guest", "UC_a"), profile("Guest", "UC_b")]);
+        assert_eq!(track.artists[1].id, None);
+        fill_artist_profiles(&mut track.artists, &[profile("LEAD", "UC_other"), profile("GUEST", "UC_guest")]);
+        assert_eq!(track.artists[0].id.as_deref(), Some("UC_lead"));
+        assert_eq!(track.artists[1].id.as_deref(), Some("UC_guest"));
+        assert_eq!(track.artist_line(), "Lead, Guest");
+    }
+
+    #[tokio::test]
+    #[ignore = "queries public YouTube Music metadata"]
+    async fn italian_album_artist_links_live() {
+        let api = Api::new(&std::env::temp_dir().join("ytm-rs-italian-album-test"));
+        api.set_locale(crate::locale::Locale { hl: "it", gl: "IT" });
+        let album = album(&api, "MPREb_S3QMLFaNCP5").await.unwrap();
+        // Each song links the album's own artist; a guest after "e" is named, not dropped
+        // (it's only linked where the album sends a link for it).
+        for (title, guest) in [("Purosangue", None), ("Ti ricordi", Some("Ghali")), ("Victory Lap", Some("Geolier"))] {
+            let track = album.tracks.iter().find(|track| track.title == title).unwrap();
+            assert!(!track.artists.iter().any(|entry| entry.name == "e"), "{title}: {:?}", track.artists);
+            assert!(track.artists.iter().any(|entry| entry.name == "Sfera Ebbasta" && entry.id.as_deref() == Some("UC7-K3cpctiu-1pUllHQqkvg")),
+                "{title}: {:?}", track.artists);
+            if let Some(guest) = guest {
+                assert!(track.artists.iter().any(|entry| entry.name == guest), "{title}: {:?}", track.artists);
+            }
+        }
     }
 
     /// The Android VR client's album queue (trimmed from a real answer, November 2026).
