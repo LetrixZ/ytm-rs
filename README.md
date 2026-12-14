@@ -25,7 +25,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/v2/hero.jpg" alt="ytm-rs playing Espresso by Sabrina Carpenter with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">
+  <img src="docs/readme/v3/hero.webp" alt="ytm-rs playing the cure by Olivia Rodrigo with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">
 </p>
 
 ## Why ytm-rs
@@ -98,11 +98,11 @@ Most YouTube Music desktop apps are the website running in a hidden browser. ytm
 ## Screenshots
 
 <p align="center">
-  <img src="docs/readme/v2/themes-grid.jpg" alt="Six of the 30 themes in Now playing: ytm-rs, Apple Music, Material 3, Spicy, Spinning Record and reCover, each with synced lyrics" width="100%">
+  <img src="docs/readme/v3/themes-grid.webp" alt="Nine of the 30 themes in Now playing: ytm-rs, Apple Music, Material 3, Spicy, Spinning Record, reCover, Apple Music Refine, Burn and Expressive, each with synced lyrics" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/readme/v2/features.jpg" alt="Light mode on the Home page, Listen together, the 10-band equalizer, the mini player, and the Last.fm and Discord connections in Settings" width="100%">
+  <img src="docs/readme/v3/features.webp" alt="Light mode on the Home page, Listen together, comments, the Up next queue, the song menu with the sleep timer, the 10-band equalizer, the mini player, and the Discord Rich Presence preview" width="100%">
 </p>
 
 ## Installation
@@ -182,7 +182,7 @@ Sign-ins are still kept by the system (Credential Manager, Keychain or your keyr
 | To… | Do this |
 | --- | --- |
 | **Sign in** | **Settings › Account › Sign in with Google.** Unlocks your feed, library, likes and history. Browsing and search work without it. If your account has more than one YouTube channel, pick one there too. |
-| **Listen together** | Click **Listen together** in the sidebar, start a jam and share the code or link. Songs guests add play next, marked with who added them, up to 5 waiting per guest. |
+| **Listen together** | Click **Listen together** in the sidebar, start a jam and share the code or link. Songs guests add play next, marked with who added them. The host sets how many each guest can have waiting (5 by default). |
 | **Transfer from Spotify** | **Settings › Connections › Transfer from Spotify**, then sign in to Spotify to pick a playlist or Liked Songs, or paste a public playlist link without signing in. Matches ytm-rs isn't sure about come to you for review before it creates a private playlist. |
 | **Upload music** | **Library › Uploads › Upload music**, or drop MP3, M4A, FLAC, OGG or WMA files on the window. Title, artist, album and cover come from the file's tags. |
 | **Download songs** | Open a song's menu and click **Download**. Files go to `Music\ytm-rs`; change this, the lyrics saved in the file and per-album or per-playlist folders in **Settings › Downloads**. |
