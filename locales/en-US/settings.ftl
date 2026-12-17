@@ -85,8 +85,12 @@ settings-skip-silence = Skip silence at the end
 settings-skip-silence-desc = When a song goes quiet for a few seconds in its second half, go on to the next one. Skips long silent endings and the hidden tracks after them.
 settings-keep-screen-on = Keep the screen on while music plays
 settings-keep-screen-on-desc = While a song plays, the app asks the system to keep the display on, as it does for a music video. Either way, music asks the computer not to go to sleep.
+settings-double-click-play = Double-click to play songs
+settings-double-click-play-desc = A single click on a song in a list selects it instead of playing; double-click to play.
 settings-hide-explicit-songs = Hide explicit songs
 settings-hide-explicit-songs-desc = Leave songs marked E out of lists, search, the queue and autoplay. Ones already playing finish.
+settings-playlist-suggestions = Suggested songs in playlists
+settings-playlist-suggestions-desc = Under your own playlists, songs YouTube Music suggests for them, each with a button to add it.
 settings-show-podcasts = Show podcasts
 settings-show-podcasts-desc = Podcast shows and episodes: a Podcasts filter on Home, in search results, and the ones you've saved in your library.
 settings-show-comments = Show comments
@@ -128,6 +132,11 @@ settings-high-quality-audio-desc = 256 kbps instead of 128 kbps, for accounts wi
 settings-output-device = Play on
 settings-output-device-desc = Where the music plays: this computer's speakers or headphones, or a speaker on your network (with Find speakers on your network on). One picked that isn't there leaves it to Windows' default until it's back.
 settings-output-device-desc-system = Where the music plays: this computer's speakers or headphones, or a speaker on your network (with Find speakers on your network on). One picked that isn't there leaves it to the system's default until it's back.
+settings-pinned-devices = Pinned devices
+settings-pinned-devices-desc = Pins two sound cards; the keyboard shortcut switches playback between them. Set the shortcut in Settings > Keyboard shortcuts.
+settings-pin-a = Pin A
+settings-pin-b = Pin B
+settings-pin-none = Nothing pinned
 settings-this-computer = This computer
 settings-on-your-network = On your network
 settings-playing-on = Playing on { $name }
@@ -195,6 +204,29 @@ settings-reverb-hall = Hall
 settings-reverb-big-hall = Big hall
 settings-playback-speed-jam-note = Back to normal while you're in a jam, so everyone hears the same song.
 
+## Sources: audio sources the listener adds themselves, asked for a song before YouTube Music. ytm-rs comes with none.
+
+settings-sources = Sources
+settings-sources-empty = Add an audio source of your own, and songs play from it when it has them. ytm-rs doesn't provide any sources.
+settings-sources-note = Asked in this order, before YouTube Music. Changes apply from the next song.
+settings-sources-downloads = Download from sources
+settings-sources-downloads-desc = Songs you download come from your sources when they have them. The original file is kept unless downloads are set to MP3. Lossless files can be ten times the size or more, including songs downloaded automatically.
+settings-source-address = Source address
+settings-source-add = Add
+settings-source-kept-note = The address is kept in Windows Credential Manager, or, if it can't be used, in a file only you can read.
+settings-source-kept-note-system = The address is kept in the system's keyring, or, if it can't be used, in a file only you can read.
+# { $name }: what the source calls itself. { $host }: the host name in its address.
+settings-source-added = Added { $name } ({ $host }).
+# Under the source address, when it can't be added.
+settings-source-bad-address = That isn't an address a source can have.
+settings-source-insecure = Use an https:// address. Plain http:// only works on this computer or your home network.
+settings-source-unreachable = Couldn't connect to that address. It may be down, or blocked by your network or internet provider.
+settings-source-not-a-source = That address didn't answer as a source does.
+settings-source-no-search = That source can't look up songs, so it can't be used.
+settings-source-declined = This source doesn't accept requests from ytm-rs.
+settings-source-already-added = That source is already in your list.
+settings-source-save-failed = Couldn't save your sources: { $error }
+
 ## Music videos
 
 settings-music-videos = Music videos
@@ -212,6 +244,8 @@ settings-hide-videos-in-search = Hide videos in search
 settings-hide-videos-in-search-desc = Only songs, albums, artists and playlists in search results.
 settings-home-music-videos = Show music videos on Home
 settings-home-music-videos-desc = Include music video shelves and videos in your Home feed instead of hiding them.
+settings-widescreen-home-videos = Widescreen thumbnails on Home
+settings-widescreen-home-videos-desc = Show music videos on Home in 16:9 widescreen instead of cropping them into squares.
 settings-skip-non-music-parts = Skip non-music parts
 settings-skip-non-music-parts-desc = Jump over talking, skits and sponsor breaks in music videos, as marked by the SponsorBlock community. Album songs don't have any.
 
@@ -219,9 +253,13 @@ settings-skip-non-music-parts-desc = Jump over talking, skits and sponsor breaks
 
 settings-romanization = Romanization
 settings-romanization-desc = Japanese, Korean, Chinese, Cyrillic and other scripts in Latin letters. Timed with the lyrics when the source has it.
+settings-roman-only = Romanized lyrics only
+settings-roman-only-desc = Show the romanization in place of each line. Keep the original where no romanization is available.
 settings-translation = Translation
 settings-translation-desc = Translated by Unison, or Google when it can't. Lyrics that ship their own translation use it.
 settings-translate-into = Translate into
+settings-skip-translation = Don't translate these languages
+settings-skip-translation-desc = Keep the original lyrics when the source identifies one of these languages. Romanization still works.
 settings-lyrics-look = Lyrics style
 settings-lyrics-look-desc = Another theme's lyrics, such as Spicy's, while the rest of the app keeps yours.
 settings-text-size = Text size
@@ -284,6 +322,8 @@ settings-always-show-seek-knob = Always show the seek knob
 settings-always-show-seek-knob-desc = The knob on the progress line stays up, not only when you point at it, in themes that have one.
 settings-centered-search-bar = Centered search bar
 settings-centered-search-bar-desc = Put the search box in the middle of the top bar, instead of beside the navigation buttons.
+settings-artist-column = Artist column in song lists
+settings-artist-column-desc = Show artists in their own column on wide song lists instead of under the title.
 settings-animated-background = Animated background
 settings-animated-background-desc = The album art slowly drifts behind everything, in themes whose background moves.
 settings-background-speed = Background speed
@@ -339,6 +379,8 @@ settings-mini-autohide = Auto-hide controls
 settings-mini-swipe = Swipe to a corner
 settings-mini-swipe-desc = A two-finger touchpad swipe over the mini player sends it to a screen corner, instead of changing the volume.
 settings-mini-autohide-desc = In lyrics mode, the top bar and player controls slide away, leaving only the lyrics. They come back while you point at the mini player.
+settings-mini-translation = Show lyric translations
+settings-mini-translation-desc = When translation is on in Lyrics, show the translation below each line on the card or in its place on the pill.
 settings-mini-pill-extended = Keep the pill extended in lyrics mode
 settings-mini-pill-extended-desc = The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls.
 settings-mini-cover-bg = Cover art background
@@ -509,6 +551,8 @@ settings-file-format = File format
 settings-file-format-desc = For songs downloaded from now on. AAC plays almost everywhere. Opus sounds a little better at the same size, but some players and devices don't play it.
 settings-file-format-aac = AAC (.m4a)
 settings-file-format-opus = Opus (.opus)
+settings-file-format-mp3 = MP3 (converted)
+settings-file-format-mp3-desc = For songs downloaded from now on. MP3 plays on every player and device, but it's converted from YouTube's stream, so it sounds a little worse than AAC or Opus and the files are larger.
 settings-no-opus = When a song has no Opus
 settings-no-opus-desc = A few songs only come as AAC.
 settings-no-opus-aac = Save it as AAC
@@ -577,6 +621,11 @@ settings-clearing = Clearing…
 settings-measuring = Measuring…
 settings-cache = Cache
 settings-clear-cache = Clear cache
+settings-audio-cache = Keep played songs on disk
+settings-audio-cache-desc = Songs you play are kept in the cache, so playing one again doesn't download it again. Downloads still come first. Turned off, the songs kept stay until you clear the cache.
+settings-audio-cache-limit = Space for played songs
+# How much the songs kept on disk take up, of the most they may. { $used } and { $limit } are sizes, such as 312 MB and 2 GB.
+settings-audio-cache-used = { $used } of { $limit } used
 
 ## Keyboard shortcuts
 
@@ -586,6 +635,9 @@ settings-next-previous-song = Next / previous song
 settings-ctrl = Ctrl
 settings-volume-up-down = Volume up / down
 settings-shortcut-seek = Back / forward 5 seconds in the song
+settings-shortcut-jump = Jump to 0%, 10% … 90% of the song
+settings-shortcut-now-playing = Open / close now playing
+settings-shortcut-device = Switch between the two pinned output devices
 settings-shortcut-like = Like the song playing, or remove its like
 settings-shortcut-command-palette = Command palette: pages, settings, playlists and actions
 settings-shortcut-open-settings = Open Settings
@@ -666,3 +718,9 @@ settings-downloads-and-counting = { $count ->
    *[other] { $shown } downloads and counting
 }
 settings-counting-downloads = Counting downloads…
+
+settings-sing-desc = Sing's download: { $size }
+settings-sing-none = Not downloaded
+settings-sing-remove = Remove
+settings-sing-removed = Removed Sing's download
+settings-sing-remove-failed = Couldn't remove all of Sing's download: { $error }

@@ -199,7 +199,8 @@ fn wrap_rows(text: &str, width: f32, rows: usize, measure: impl Fn(&str) -> f32)
 /// language. (egui's label would lay its words out left to right.)
 pub fn note(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> Response {
     if !crate::bidi::has_rtl(text) {
-        return ui.label(egui::RichText::new(text).font(font).color(color));
+        // Wrapped in a horizontal row too, where egui would let it run past the edge.
+        return ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).wrap());
     }
     let w = ui.available_width();
     let g = galley_wrapped_based(ui, text, font, color, w, usize::MAX, ui_base());
@@ -843,15 +844,19 @@ fn fetch_px(px: u32) -> u32 {
 /// window) keeps showing instead of blanking until the new size arrives, or for good
 /// if that download fails.
 fn steady_url(ctx: &egui::Context, base: &str, px: u32) -> String {
-    let want = sized(base, px);
-    let id = egui::Id::unique(("cover-shown", base));
+    steady_url_for(ctx, base, px, false)
+}
+
+fn steady_url_for(ctx: &egui::Context, base: &str, px: u32, wide: bool) -> String {
+    let want = crate::model::sized_for(base, px, wide);
+    let id = egui::Id::unique(("cover-shown", base, wide));
     let ready = matches!(egui::Image::new(want.as_str()).load_for_size(ctx, Vec2::splat(px as f32)), Ok(egui::load::TexturePoll::Ready { .. }));
     if ready {
         ctx.data_mut(|d| d.insert_temp(id, px));
         return want;
     }
     match ctx.data(|d| d.get_temp::<u32>(id)) {
-        Some(shown) if shown != px => sized(base, shown),
+        Some(shown) if shown != px => crate::model::sized_for(base, shown, wide),
         _ => want,
     }
 }
@@ -946,43 +951,58 @@ pub fn paint_preview_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], side: f32, rad
 /// [`paint_cover`], false when there's none to show: no thumbnail, or it couldn't be had.
 fn cover_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) -> bool {
     let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
-    cover_px_shown(ui, rect, thumbs, radius, zoom, px)
+    cover_px_shown(ui, rect, thumbs, radius, zoom, px, false)
 }
 
 /// [`paint_cover`] fetching the image at `px` rather than the drawn size. A cover that
 /// animates in size must ask for one fixed size: every new size is a new download,
 /// blank until it arrives.
 pub fn paint_cover_px(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32) {
-    cover_px_shown(ui, rect, thumbs, radius, zoom, px);
+    cover_px_shown(ui, rect, thumbs, radius, zoom, px, false);
 }
 
-fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32) -> bool {
+/// Whether a cover drawn `px` across needs YouTube's 720 thumbnail rather than `t`. A
+/// video's thumbnail is listed at most 480 tall, a square of 480 from it; a wide card
+/// shows its whole width, so there only the width counts (a 400×225 one does at 360).
+fn wants_bigger(px: u32, t: &Thumb, wide: bool) -> bool {
+    if wide { px > t.width } else { px > t.height }
+}
+
+/// Paint a 16:9 widescreen thumbnail into `rect` (cropping 4:3 letterboxing or square images).
+fn paint_cover_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
+    let px = (rect.width().max(rect.height()) * ui.ctx().pixels_per_point()) as u32;
+    cover_px_shown(ui, rect, thumbs, radius, zoom, px, true);
+}
+
+fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32, wide: bool) -> bool {
     if !ui.is_rect_visible(rect) {
         return true;
     }
     let px = fetch_px(px);
     ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
     let Some(t) = pick_thumb(thumbs, px.min(544)) else {
-        icon_at(ui, rect.center(), icon::MUSIC, rect.width() * 0.3, theme::text_faint());
+        icon_at(ui, rect.center(), icon::MUSIC, rect.width().min(rect.height()) * 0.3, theme::text_faint());
         return false;
     };
-    let mut uv = t.square_uv();
-    if zoom > 1.0 {
-        // Zoom by cropping the UV rect: stays inside the rounded corners.
-        let c = uv.center();
-        let half = uv.size() / (2.0 * zoom);
-        uv = Rect::from_center_size(c, half * 2.0);
-    }
-    let url = steady_url(ui.ctx(), &t.url, px);
-    let shown = remote_shown(ui, &url, rect, radius, uv, Color32::WHITE);
-    // A video's thumbnail is listed at most 480 tall, a square of 480 from it: a bigger
-    // cover gets YouTube's 720 one once it's there.
-    if px > t.height
+    let zoom_uv = |mut uv: Rect| {
+        if zoom > 1.0 {
+            let c = uv.center();
+            uv = Rect::from_center_size(c, uv.size() / zoom);
+        }
+        uv
+    };
+    let url = steady_url_for(ui.ctx(), &t.url, px, wide);
+    let shown = remote_shown_with(ui, &url, rect, radius, Color32::WHITE, |size| {
+        // Use the loaded texture's actual dimensions for widescreen so Google hosts never stretch.
+        let uv = if wide { Thumb::wide_uv_for(size.x.round() as u32, size.y.round() as u32) } else { t.square_uv() };
+        zoom_uv(uv)
+    });
+    if wants_bigger(px, t, wide)
         && let Some(big) = crate::model::ytimg_max(&t.url)
     {
-        // Always 16:9, whatever shape the listed one was.
-        let wide = Thumb { url: String::new(), width: 1280, height: 720 }.square_uv();
-        paint_when_ready(ui, &big, rect, radius, if zoom > 1.0 { Rect::from_center_size(wide.center(), wide.size() / zoom) } else { wide });
+        let full = Thumb { url: String::new(), width: 1280, height: 720 };
+        let big_uv = zoom_uv(if wide { full.wide_uv() } else { full.square_uv() });
+        paint_when_ready(ui, &big, rect, radius, big_uv);
     }
     shown
 }
@@ -1066,7 +1086,13 @@ pub fn paint_disc(ui: &Ui, center: Pos2, r: f32, thumbs: &[Thumb], angle: f32, t
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
 /// `card_menu_contents`.
 pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) {
-    let height = width + 58.0;
+    card_sized(ui, c, Vec2::splat(width), false, liked, pin, acts);
+}
+
+/// [`card`] with an explicit image size (`size.x × size.y`), using 16:9 framing when `wide`.
+pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) {
+    let (width, img_h) = (size.x, size.y);
+    let height = img_h + 58.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
@@ -1079,8 +1105,8 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
     let cl = &look.card_look;
     // The whole picture lifting on hover, inside the space it's been given.
     let press = if resp.is_pointer_button_down_on() { look.controls.press_cards } else { 1.0 };
-    let img = Rect::from_center_size(rect.min + Vec2::splat(width / 2.0) - vec2(0.0, cl.lift_px * h), Vec2::splat(width * (1.0 + (cl.hover_scale - 1.0) * h) * press));
-    let radius = if c.round { width / 2.0 } else { theme::card_radius().min(width / 2.0) };
+    let img = Rect::from_center_size(rect.min + size / 2.0 - vec2(0.0, cl.lift_px * h), size * ((1.0 + (cl.hover_scale - 1.0) * h) * press));
+    let radius = if c.round { img_h / 2.0 } else { theme::card_radius().min(img_h / 2.0) };
     if let Some([y, blur, a]) = cl.shadow.filter(|_| cl.shadow_rest || h > 0.0) {
         soft_shadow(ui, img.translate(vec2(0.0, y)), radius, blur, if cl.shadow_rest { a } else { a * h });
     }
@@ -1090,7 +1116,12 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
     if look.card_stroke > 0.0 {
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(look.card_stroke)), egui::StrokeKind::Inside);
     }
-    paint_cover(ui, img, &c.thumbs, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
+    let zoom = 1.0 + cl.image_zoom * h * theme::hover_k();
+    if wide {
+        paint_cover_wide(ui, img, &c.thumbs, radius, zoom);
+    } else {
+        paint_cover(ui, img, &c.thumbs, radius, zoom);
+    }
     if h > 0.0 && !c.round {
         ui.painter().rect_filled(img, radius, theme::shade(cl.image_dim * h));
     }
@@ -1103,6 +1134,13 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
     // Play button rises into the corner on hover; on the playing item it stays up
     // and shows pause.
     let active = active_state(ui, &c.target);
+    // A song's: Alt held over it plays a bit of its hook (hook_preview), bars on its cover.
+    if let Target::Song(t) = &c.target
+        && super::hook_preview::row(ui, t, pointer_on(&resp) && active.is_none())
+    {
+        ui.painter().rect_filled(img, radius, theme::shade(0.45));
+        equalizer(ui, Rect::from_center_size(img.center(), Vec2::splat((img.width() * 0.3).min(56.0))), ui.input(|i| i.time), true, Color32::WHITE);
+    }
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
     if h > 0.01 {
@@ -1115,7 +1153,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
         let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
         let rest_a = egui::lerp(cl.play_alpha..=cl.play_hover_alpha.unwrap_or(cl.play_alpha), ph) * h;
-        let back = crate::preset::hex(&cl.play_color).map_or(theme::shade(rest_a), |c| theme::with_alpha(c, rest_a));
+        let back = crate::preset::colour_or(&cl.play_color, accent).map_or(theme::shade(rest_a), |c| theme::with_alpha(c, rest_a));
         let back = if cl.play_hover_accent { theme::lerp_color(back, accent, ph) } else { back };
         if let Some(g) = look.glass.card_play {
             crate::shader::frost(ui.painter(), Rect::from_center_size(center, prect.size() + Vec2::splat(4.0 * ph)), crate::shader::Frost { look: g, radius: 999.0, opacity: h, fade: 0.0 });
@@ -1127,7 +1165,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
         if cl.play_ring > 0.0 {
             ui.painter().circle_stroke(center, play_r - 0.5, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, cl.play_ring * h)));
         }
-        let glyph_c = crate::preset::hex(&cl.play_glyph_color).unwrap_or(Color32::WHITE);
+        let glyph_c = crate::preset::colour_or(&cl.play_glyph_color, accent).unwrap_or(Color32::WHITE);
         play_pause_glyph(ui, center, cl.play_glyph_px * (1.0 + (cl.play_hover_scale - 1.0) * ph), theme::with_alpha(glyph_c, h), playing);
         play_hit = p.clicked();
     }
@@ -1373,6 +1411,13 @@ pub fn menu_popup<'a>(resp: &Response) -> egui::Popup<'a> {
     egui::Popup::menu(resp).frame(theme::menu_frame(&resp.ctx.global_style()))
 }
 
+/// [`menu_popup`] open while `open` is, for a dropdown inside another menu: egui keeps
+/// one menu open at a time, so opening this one the usual way would close that menu.
+pub fn menu_popup_bool<'a>(resp: &Response, open: &'a mut bool) -> egui::Popup<'a> {
+    popup_extras(&resp.ctx, egui::Popup::default_response_id(resp), *open);
+    egui::Popup::menu(resp).open_bool(open).frame(theme::menu_frame(&resp.ctx.global_style()))
+}
+
 /// A menu that a right-click anywhere on `resp` opens at the pointer, even over the
 /// buttons and links inside it, which take the click themselves. Any other click on
 /// it closes the menu.
@@ -1440,26 +1485,37 @@ pub fn menu_plain(ui: &mut Ui, label: &str) -> bool {
 /// A menu row that opens `contents` beside the menu, on hover or click; an arrow at its
 /// end says so. Looks like [`menu_action`]'s rows, and what it opens like [`menu_popup`].
 pub fn menu_submenu(ui: &mut Ui, glyph: Option<char>, label: &str, contents: impl FnOnce(&mut Ui)) {
-    use egui::containers::menu::{MenuConfig, SubMenu};
     let (response, _) = menu_row_at(ui, glyph, label, true, None, true);
+    show_submenu(ui, &response, contents);
+}
+
+/// Opens `contents` beside the menu from the row `response`, on hover or click, framed
+/// and animated like [`menu_popup`]. Every submenu in the app goes through here.
+pub(super) fn show_submenu(ui: &mut Ui, response: &Response, contents: impl FnOnce(&mut Ui)) {
+    use egui::containers::menu::{MenuConfig, SubMenu};
     let id = SubMenu::id_from_widget_id(response.id);
     // The menu's own rows below this one keep the time it opened, so they don't slide in
     // again with the submenu's.
     let menu_opened = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::unique("menu-opened")));
-    popup_extras(ui.ctx(), id, submenu_open(ui, id));
+    popup_extras(ui.ctx(), id, submenu_open_id(ui, id));
     // egui frames a submenu with the window's fill; the menu's frame differs from it only there.
     let config = MenuConfig::find(ui).style(|s: &mut egui::Style| {
         egui::containers::menu::menu_style(s);
         s.visuals.window_fill = theme::menu_fill();
     });
-    SubMenu::new().config(config).show(ui, &response, contents);
+    SubMenu::new().config(config).show(ui, response, contents);
     if let Some(since) = menu_opened {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("menu-opened"), since));
     }
 }
 
+/// Whether the submenu that the row `response` opens is open.
+pub(super) fn submenu_open(ui: &Ui, response: &Response) -> bool {
+    submenu_open_id(ui, egui::containers::menu::SubMenu::id_from_widget_id(response.id))
+}
+
 /// Whether the submenu `id` is open: egui keeps that in the menu, not with its popups.
-fn submenu_open(ui: &Ui, id: egui::Id) -> bool {
+fn submenu_open_id(ui: &Ui, id: egui::Id) -> bool {
     egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(id))
 }
 
@@ -1483,7 +1539,7 @@ fn menu_row_at(ui: &mut Ui, glyph: Option<char>, label: &str, arrow: bool, unlik
     });
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), m.row_px.max(26.0)), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let lit = response.hovered() || (opens && submenu_open(ui, egui::containers::menu::SubMenu::id_from_widget_id(response.id)));
+    let lit = response.hovered() || (opens && submenu_open(ui, &response));
     if lit {
         ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(m.hover));
     }
@@ -1567,7 +1623,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, re
     }
     // Only a song whose own row, signed in, carried YouTube Music's Save to library toggle:
     // an upload's, an episode's and a signed-out one's don't.
-    if let Some(saved) = crate::ytm::in_library(&t.id)
+    if let Some(saved) = super::saved::song(&t.id)
         && menu_action(ui, Some(icon::LIBRARY), if saved { crate::tr!("ui-remove-library") } else { crate::tr!("ui-save-library") })
     {
         acts.push(Action::SaveToLibrary(Target::Song(t.clone()), !saved));
@@ -1672,7 +1728,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, liked: bool, acts: &mut Vec<Act
 
 /// The album Go to album opens for `t`: its own, or the one `card` (a song card's) names.
 /// Neither, and the menu has no Go to album.
-fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
+pub(super) fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
     t.album.as_ref().and_then(|a| a.id.clone()).or_else(|| card.map(str::to_owned))
 }
 
@@ -1879,6 +1935,9 @@ pub struct RowOpts {
     /// Leave room for a plays column, whether or not this song has a count: set for a
     /// whole list, so its album and plays columns line up from row to row.
     pub plays_col: bool,
+    /// The duration column's width, whether or not this song has one: set for a whole list
+    /// (`list_dur_w`), so its album column lines up from row to row.
+    pub dur_w: f32,
     pub current: bool,
     pub playing: bool,
     pub accent: Color32,
@@ -1900,8 +1959,48 @@ pub struct RowOpts {
     /// The song playing, in another list than the queue's: a click plays it again from this one, so on hover it shows play, not the bars.
     pub replays: bool,
     pub hidden: bool,
+    /// Settings › Appearance › Artist column in song lists: on a wide row, the artists in a
+    /// column of their own instead of under the title.
+    pub artist_col: bool,
 }
 
+/// Where a song row's text columns go, from the left of its text (`x`) over `avail` points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowColumns {
+    title_w: f32,
+    artist_x: Option<f32>,
+    album_x: Option<f32>,
+    plays_x: Option<f32>,
+}
+
+/// A song row's columns. Narrow, everything is under the title. Wide, the album and plays
+/// get columns of their own, and the artists too with `artist_col` (and a credit worth
+/// showing): the title makes room for them. The plays column stays where it is either way.
+fn row_columns(x: f32, avail: f32, show_album: bool, plays_col: bool, artist_col: bool) -> RowColumns {
+    let wide = avail > 520.0;
+    let at = |f: f32| Some(x + avail * f);
+    if wide && artist_col {
+        return RowColumns {
+            title_w: avail * 0.32,
+            artist_x: at(0.35),
+            album_x: if show_album { at(0.6) } else { None },
+            plays_x: if plays_col { at(0.82) } else { None },
+        };
+    }
+    let (title_w, plays_x, album_x) = match (wide, show_album, plays_col) {
+        (true, true, true) => (avail * 0.45, at(0.82), at(0.5)),
+        (true, true, false) => (avail * 0.55, None, at(0.6)),
+        (true, false, true) => (avail * 0.78, at(0.82), None),
+        _ => (avail, None, None),
+    };
+    RowColumns { title_w, artist_x: None, album_x, plays_x }
+}
+
+/// The plays column's text, cut short before the heart and the length at `text_right`: a
+/// long count ("986 млн прослушиваний") ran under the heart (#1034).
+fn plays_galley(ui: &Ui, plays: &str, px: f32, text_right: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    galley(ui, plays, theme::regular(13.5), color, (text_right - px - 8.0).max(0.0))
+}
 
 /// A song row's height with the space to the next.
 pub fn row_height(ui: &Ui) -> f32 {
@@ -1938,6 +2037,157 @@ pub fn visible_rows_gap(ui: &mut Ui, n: usize, after: usize, gap: f32, mut row: 
     ui.add_space((n - last) as f32 * h + if last <= after { gap } else { 0.0 });
 }
 
+fn double_click_id() -> egui::Id {
+    egui::Id::unique("double-click-to-play")
+}
+
+/// Share Settings › Playback › Double-click to play songs with track rows.
+pub fn set_double_click_to_play(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(double_click_id(), on));
+}
+
+pub fn double_click_to_play(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(double_click_id())).unwrap_or(false)
+}
+
+/// Whether `resp` should play the track row. With Double-click to play on (unless `pick`
+/// is choosing a song for another action): a double click, a single click on the cover's
+/// play icon, or Enter or a screen reader's press on the row, as those have no second click.
+/// Otherwise any click. The cover plays on its first click only: the second of a double one
+/// would play the song again, which pauses it.
+pub fn row_activated(ui: &Ui, resp: &Response, pick: bool) -> bool {
+    if !pick && double_click_to_play(ui) {
+        if on_play_icon(ui, resp) { !resp.double_clicked() } else { resp.double_clicked() || keyed(resp) }
+    } else {
+        resp.clicked()
+    }
+}
+
+/// A click that came from the keyboard or a screen reader, not the mouse.
+fn keyed(resp: &Response) -> bool {
+    resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary)
+}
+
+/// How a click picks a song row in a list that can pick songs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowPick {
+    /// The row joins the picks, or leaves them (Ctrl-click, or any click while picking).
+    Toggle,
+    /// The rows from the last one picked to this one (Shift-click).
+    Range,
+    /// The row alone, as in a file list: Double-click to play's single click.
+    Only,
+}
+
+/// What a click on a song row in a list that can pick songs does: a pick, play, or both
+/// (a double click picks the row, then plays it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RowClick {
+    pub pick: Option<RowPick>,
+    pub play: bool,
+}
+
+/// A click on a song row, as `row_click_does` reads it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Click {
+    /// Clicked in any way: the mouse, Enter, or a screen reader.
+    pub clicked: bool,
+    /// Clicked with the mouse's main button.
+    pub mouse: bool,
+    pub double: bool,
+    /// On the row's checkbox.
+    pub on_box: bool,
+    /// On the cover's (or track number's) play icon while not selecting.
+    pub on_play: bool,
+    pub command: bool,
+    pub shift: bool,
+}
+
+/// What `resp`, a song row in a list that can pick songs, was clicked for. `selecting`:
+/// some are picked or the Select button is on, which is `mode`; `pick`: choosing a song for
+/// a transfer, where a click picks it for that.
+pub fn row_click(ui: &Ui, resp: &Response, pick: bool, selecting: bool, mode: bool) -> RowClick {
+    let mods = ui.input(|i| i.modifiers);
+    // Only the mouse clicks the checkbox: Enter or a screen reader's press plays the row
+    // wherever the pointer rests.
+    let on_box = selecting && resp.clicked_by(egui::PointerButton::Primary) && on_checkbox(ui, resp);
+    let on_play = !selecting && on_play_icon(ui, resp);
+    let click = Click { clicked: resp.clicked(), mouse: resp.clicked_by(egui::PointerButton::Primary), double: resp.double_clicked(), on_box, on_play, command: mods.command, shift: mods.shift };
+    row_click_does(click, !pick && double_click_to_play(ui), selecting, mode)
+}
+
+/// What `c` does on a song row: with Double-click to play (`double_to_play`) a mouse click
+/// picks the row alone and a double one plays it, as in a file list, except clicking the
+/// cover's play icon plays at once (its first click only: a second play of the song playing
+/// pauses it); Ctrl and Shift still add to the picks. Without, a click plays unless songs are
+/// being picked.
+pub fn row_click_does(c: Click, double_to_play: bool, selecting: bool, mode: bool) -> RowClick {
+    let plain = !c.command && !c.shift;
+    // The checkbox takes the mouse's clicks only, and with Double-click to play not the
+    // second of a double click: the first one picked the row, which put the box there.
+    let on_box = c.on_box && c.mouse && !(double_to_play && c.double);
+    // Every click toggles a pick: in the Select button's mode, on the checkbox, or while
+    // picking without Double-click to play.
+    let toggles = selecting && (mode || on_box || !double_to_play);
+    if c.clicked && (toggles || !plain) {
+        return RowClick { pick: Some(if c.shift { RowPick::Range } else { RowPick::Toggle }), play: false };
+    }
+    if !plain {
+        RowClick::default()
+    } else if double_to_play {
+        if c.on_play && !selecting {
+            RowClick { pick: None, play: !c.double }
+        } else {
+            RowClick { pick: c.mouse.then_some(RowPick::Only), play: c.double || (c.clicked && !c.mouse) }
+        }
+    } else {
+        RowClick { pick: None, play: c.clicked && !selecting }
+    }
+}
+
+/// Whether the pointer clicked the cover's (or track number's) play icon on `resp`.
+fn on_play_icon(ui: &Ui, resp: &Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary)
+        && ui.data(|d| d.get_temp::<bool>(resp.id.with("on-play"))).unwrap_or(false)
+}
+
+/// Whether the pointer is on a picking song row's checkbox, which leads the row.
+fn on_checkbox(ui: &Ui, resp: &Response) -> bool {
+    let look = &crate::preset::active().app;
+    let in_queue = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue"))).unwrap_or(false);
+    let pad = if in_queue { look.queue_look.pad.unwrap_or(look.row_look.pad) } else { look.row_look.pad };
+    ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < resp.rect.left() + pad + 30.0)
+}
+
+/// A song lasting this long or more shows "10:00:00", which needs a wider column.
+const TEN_HOURS: u32 = 36_000;
+
+/// A song row's duration column: room for "59:59" and "9:59:59", and a little more for a
+/// length of ten hours or more ("10:00:00"), which would run into the like button.
+fn time_col_w(secs: u32) -> f32 {
+    if secs >= TEN_HOURS { 64.0 } else { 52.0 }
+}
+
+/// Space for a song row's duration or the queue's `×` that takes its place: the list's
+/// `dur_w` (see `list_dur_w`), and the usual room for the × in a list without durations.
+fn row_duration_width(dur_w: f32, queue_remove: bool) -> f32 {
+    if queue_remove { dur_w.max(time_col_w(0)) } else { dur_w }
+}
+
+/// A list's `RowOpts::dur_w`: room for its longest duration, the same on every row so its
+/// columns line up, and none when no song has one, so titles aren't cut off by an empty gap
+/// after the like button (#1092).
+pub fn list_dur_w<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> f32 {
+    let mut w = 0.0_f32;
+    for d in tracks.into_iter().filter_map(|t| t.duration) {
+        w = w.max(time_col_w(d));
+        if d >= TEN_HOURS {
+            break;
+        }
+    }
+    w
+}
+
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
 pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) -> Response {
     track_row_with_artist_links(ui, t, o, None, acts)
@@ -1964,7 +2214,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     let (rating, show_rating, dimmed) = super::ratings::row(ui, t, o.liked, hovered && like_on_hover);
     let rating = rating.filter(|r| show_rating && (*r != SongRating::Indifferent || like_on_hover));
     let opacity = if o.hidden { 0.45 } else if dimmed { 0.58 } else { 1.0 };
-    let dur_w = 52.0;
+    let dur_w = row_duration_width(o.dur_w, o.queue_remove.is_some());
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     // Picking: the cover (left 54 px) plays, the rest of the row picks.
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
@@ -1998,7 +2248,10 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     }
     // While selecting, the cover only shows the song (clicks pick) and picked rows are tinted.
     let h = if o.selected.is_some() { 0.0 } else { h };
-    let bars = o.current && !(o.replays && h > 0.0);
+    // Alt held over it plays a bit of its hook (hook_preview): its bars show meanwhile.
+    let previewing = super::hook_preview::row(ui, t, hovered && !o.current);
+    let bars = (o.current && !(o.replays && h > 0.0)) || previewing;
+    let bars_on = o.playing || previewing;
     if o.selected == Some(true) {
         ui.painter().rect_filled(rect, rl.radius, theme::with_alpha(o.accent, 0.14));
     }
@@ -2014,16 +2267,17 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         checkbox(ui, base.id.with("pick"), pos2(x + 10.0, cy), on, resp.hovered(), resp.is_pointer_button_down_on());
         x += 30.0;
     }
-    if let Some(n) = o.number {
+    let play_rect = if let Some(n) = o.number {
         let slot = Rect::from_center_size(pos2(x + 12.0, cy), vec2(24.0, 24.0));
         if bars {
-            equalizer(ui, slot.shrink(4.0), o.time, o.playing, theme::with_alpha(o.accent, opacity));
+            equalizer(ui, slot.shrink(4.0), o.time, bars_on, theme::with_alpha(o.accent, opacity));
         } else if h > 0.5 {
             play_triangle(ui, slot.center(), 6.0, theme::text());
         } else {
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, n.to_string(), theme::regular(14.0), theme::with_alpha(theme::text_dim(), opacity));
         }
         x += 36.0;
+        slot
     } else {
         let img = Rect::from_min_size(pos2(x, cy - rl.thumb_px / 2.0), Vec2::splat(rl.thumb_px));
         let tr = rl.thumb_radius.unwrap_or_else(theme::thumb_radius);
@@ -2042,24 +2296,26 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         }
         if bars {
             ui.painter().rect_filled(img, tr, theme::shade(0.45));
-            equalizer(ui, img.shrink(10.0), o.time, o.playing, Color32::WHITE);
+            equalizer(ui, img.shrink(10.0), o.time, bars_on, Color32::WHITE);
         } else if h > 0.0 {
             ui.painter().rect_filled(img, tr, theme::shade(rl.image_dim * h));
             play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, h));
         }
         x += rl.thumb_px + 14.0;
+        img
+    };
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        let on_play = o.selected.is_none()
+            && !o.pick
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| play_rect.contains(p));
+        ui.data_mut(|d| d.insert_temp(resp.id.with("on-play"), on_play));
     }
     let right = rect.right() - 41.0 - rl.pad;
     let dim = theme::with_alpha(theme::text_dim(), rl.byline_alpha * opacity);
     let text_right = right - dur_w - rating_w;
     let avail = text_right - x;
-    let wide = avail > 520.0;
-    let (title_w, plays_x, album_x) = match (wide, o.show_album, o.plays_col) {
-        (true, true, true) => (avail * 0.45, Some(x + avail * 0.82), Some(x + avail * 0.5)),
-        (true, true, false) => (avail * 0.55, None, Some(x + avail * 0.6)),
-        (true, false, true) => (avail * 0.78, Some(x + avail * 0.82), None),
-        _ => (avail, None, None),
-    };
+    // An album's own artists are left out, so those rows keep the usual columns.
+    let RowColumns { title_w, artist_x, album_x, plays_x } = row_columns(x, avail, o.show_album, o.plays_col, o.artist_col && !o.album_artists);
     let plays = t.plays.map(|n| crate::tr!("status-plays", count = n, shown = crate::i18n::count(n)));
     // On light pages the accent is deepened against the page, not the playing row's darker
     // fill: a pale one fell to 2:1 there.
@@ -2070,7 +2326,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     } else {
         theme::text()
     };
-    let artists = if o.album_artists { String::new() } else { t.artist_line() };
+    let artists = if o.album_artists || artist_x.is_some() { String::new() } else { t.artist_line() };
     let sub = match (&plays, plays_x) {
         (Some(p), None) if artists.is_empty() => Some(p.clone()),
         (Some(p), None) => Some(format!("{artists} \u{2022} {p}")),
@@ -2096,8 +2352,16 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         let links = if o.album_artists { &[][..] } else { &t.artists[..] };
         artist_text(ui, pos2(x + mark_w, cy + 2.0), sub, links, video_id, theme::regular(13.0), dim, title_w - mark_w, acts);
     }
+    if let Some(ax) = artist_x {
+        // Its own column: the names still link, and it stops before the next column.
+        let room = album_x.or(plays_x).unwrap_or(text_right) - ax - 10.0;
+        artist_text(ui, pos2(ax, cy - 8.0), &t.artist_line(), &t.artists, video_id, theme::regular(13.0), dim, room, acts);
+    }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
-        ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
+        let g = plays_galley(ui, p, px, text_right, dim);
+        let pr = Rect::from_min_size(pos2(px, cy - g.size().y / 2.0), g.size());
+        ui.painter().galley(pr.min, g.clone(), dim);
+        tip_if_elided(ui, pr, &g, p);
     }
     if let (Some(ax), Some(album)) = (album_x, &t.album) {
         let w = plays_x.unwrap_or(text_right) - ax - 10.0;
@@ -2434,13 +2698,75 @@ fn shelf_page_starts(count: usize, visible: usize) -> Vec<usize> {
     starts
 }
 
-fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 {
-    let next = if nudge > 0 {
-        starts.iter().copied().find(|&start| start as f32 * step > from + 0.5).unwrap_or(*starts.last().unwrap())
+fn shelf_offset_target(stops: &[f32], from: f32, nudge: i32) -> f32 {
+    if nudge > 0 {
+        stops.iter().copied().find(|&s| s > from + 0.5).unwrap_or(*stops.last().unwrap())
     } else {
-        starts.iter().copied().rev().find(|&start| (start as f32 * step) < from - 0.5).unwrap_or(starts[0])
-    };
-    next as f32 * step
+        stops.iter().copied().rev().find(|&s| s < from - 0.5).unwrap_or(stops[0])
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 {
+    let stops: Vec<f32> = starts.iter().map(|&s| s as f32 * step).collect();
+    shelf_offset_target(&stops, from, nudge)
+}
+
+struct MixedLayout {
+    xs: Vec<f32>,
+    stops: Vec<f32>,
+    page_widths: Vec<f32>,
+    content_width: f32,
+}
+
+/// Whole-card page stops and exact per-page viewport widths for a mixed-width shelf so no
+/// card is ever sliced on the left or right edge when resting at a page stop.
+fn mixed_page_layout(widths: &[f32], gap: f32, full: f32) -> MixedLayout {
+    if widths.is_empty() {
+        return MixedLayout { xs: Vec::new(), stops: vec![0.0], page_widths: vec![0.0], content_width: 0.0 };
+    }
+    let mut xs = Vec::with_capacity(widths.len());
+    let mut x = 0.0;
+    for &w in widths {
+        xs.push(x);
+        x += w + gap;
+    }
+    let natural_width = (x - gap).max(0.0);
+    // Start of the final page: walk back from the last card while whole cards fit in `full`.
+    let mut last_start = widths.len() - 1;
+    while last_start > 0 && natural_width - xs[last_start - 1] <= full + 0.5 {
+        last_start -= 1;
+    }
+    let mut stops = Vec::new();
+    let mut page_widths = Vec::new();
+    let mut i = 0;
+    loop {
+        if i >= last_start {
+            stops.push(xs[last_start]);
+            page_widths.push((natural_width - xs[last_start]).min(full));
+            break;
+        }
+        stops.push(xs[i]);
+        let mut j = i + 1;
+        while j < widths.len() && xs[j] + widths[j] <= xs[i] + full + 0.5 {
+            j += 1;
+        }
+        let end_x = xs[j - 1] + widths[j - 1];
+        page_widths.push((end_x - xs[i]).min(full));
+        i = j;
+    }
+    let content_width = natural_width.max(*stops.last().unwrap() + *page_widths.last().unwrap());
+    MixedLayout { xs, stops, page_widths, content_width }
+}
+
+fn page_width_for(stops: &[f32], page_widths: &[f32], offset: f32, fallback: f32) -> f32 {
+    // Latch to the nearest page's whole-card width instead of falling back to `full` on
+    // tiny scroll offsets, so trackpad/inertia jitter never flickers cut-off cards at the edge.
+    stops
+        .iter()
+        .zip(page_widths)
+        .min_by(|(a, _), (b, _)| (*a - offset).abs().total_cmp(&(*b - offset).abs()))
+        .map_or(fallback, |(_, &w)| w)
 }
 
 fn shelf_arrows_id(id: &str) -> egui::Id {
@@ -2472,7 +2798,72 @@ pub fn shelf_visible(full: f32, item_width: f32, gap: f32) -> usize {
 
 /// Horizontal scroller that animates between aligned pages of cards or song columns.
 pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: f32, gap: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    let step = item_width + gap;
+    let full = ui.available_width();
+    let visible = shelf_visible(full, item_width, gap);
+    // Only whole cards or columns show: one cut off at the edge looks broken, not like a
+    // hint that there's more (the arrows say that).
+    let viewport = (visible as f32 * step - gap).min(full);
+    let starts = shelf_page_starts(count, visible);
+    let stops: Vec<f32> = starts.iter().map(|&s| s as f32 * step).collect();
+    let page_widths = vec![viewport; stops.len()];
+    let xs: Vec<f32> = (0..count).map(|i| i as f32 * step).collect();
+    let last_start = *starts.last().unwrap();
+    // Give the last page enough trailing room to land exactly on its first item.
+    let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
+    h_scroll_with(ui, id, nudge, full, content_width, &xs, &stops, &page_widths, count > visible, add)
+}
+
+/// Horizontal scroller supporting mixed card widths in a single shelf without cutting off cards.
+pub fn h_scroll_widths<R>(ui: &mut Ui, id: &str, nudge: i32, widths: &[f32], gap: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    if widths.is_empty() {
+        return h_scroll(ui, id, nudge, 0, 1.0, gap, add);
+    }
+    if widths.iter().all(|&w| (w - widths[0]).abs() < 0.1) {
+        return h_scroll(ui, id, nudge, widths.len(), widths[0], gap, add);
+    }
+    let full = ui.available_width();
+    let layout = mixed_page_layout(widths, gap, full);
+    h_scroll_with(ui, id, nudge, full, layout.content_width, &layout.xs, &layout.stops, &layout.page_widths, layout.stops.len() > 1, add)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn h_scroll_with<R>(
+    ui: &mut Ui,
+    id: &str,
+    nudge: i32,
+    full: f32,
+    content_width: f32,
+    xs: &[f32],
+    stops: &[f32],
+    page_widths: &[f32],
+    has_more: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
     let sid = egui::Id::unique(("hscroll", id));
+    let reveal = ui.ctx().data_mut(|d| d.remove_temp::<usize>(shelf_reveal_id(id)));
+    let (inner, arrows, reached_end) = scroll_strip(ui, sid, reveal, nudge, full, content_width, xs, stops, page_widths, has_more, add);
+    let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
+    if was != arrows {
+        ui.ctx().request_repaint();
+    }
+    (inner, reached_end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scroll_strip<R>(
+    ui: &mut Ui,
+    sid: egui::Id,
+    reveal: Option<usize>,
+    nudge: i32,
+    full: f32,
+    content_width: f32,
+    xs: &[f32],
+    stops: &[f32],
+    page_widths: &[f32],
+    has_more: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, (bool, bool), bool) {
     let anim_id = sid.with("anim");
     // ScrollArea hashes its id_salt once more. Read that same ID, or left clicks
     // always appear to start from zero.
@@ -2485,17 +2876,6 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
         d.remove::<f32>(target_id);
         d.remove::<f32>(coast_id);
     });
-    let step = item_width + gap;
-    let full = ui.available_width();
-    let visible = shelf_visible(full, item_width, gap);
-    // Only whole cards or columns show: one cut off at the edge looks broken, not like a
-    // hint that there's more (the arrows say that).
-    let viewport = (visible as f32 * step - gap).min(full);
-    let starts = shelf_page_starts(count, visible);
-    let last_start = *starts.last().unwrap();
-    // Give the last page enough trailing room to land exactly on its first item.
-    let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
-    let max_scroll = (content_width - viewport).max(0.0);
     let mut reached_end = false;
     // Where the arrows send it, and apart from that where a flick coasts to: the arrows
     // page on from where it is now, not from where a flick would have stopped.
@@ -2503,13 +2883,15 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     let mut coast: Option<f32> = ui.ctx().data(|d| d.get_temp(coast_id));
     let mut go = None;
     if nudge != 0 {
-        let t = shelf_page_target(&starts, step, target.unwrap_or(current), nudge);
-        reached_end = nudge > 0 && count > visible && (t - last_start as f32 * step).abs() < 0.5;
+        let t = shelf_offset_target(stops, target.unwrap_or(current), nudge);
+        reached_end = nudge > 0 && has_more && (t - *stops.last().unwrap()).abs() < 0.5;
         go = Some(t);
     }
     // An item asked into view leads the shelf, or is on its last page.
-    if let Some(index) = ui.ctx().data_mut(|d| d.remove_temp::<usize>(shelf_reveal_id(id))) {
-        go = Some(index.min(last_start) as f32 * step);
+    if let Some(index) = reveal
+        && let Some(&x) = xs.get(index)
+    {
+        go = Some(x.min(*stops.last().unwrap()));
     }
     if let Some(t) = go {
         // Snap the animator to the real position, then glide to the target.
@@ -2520,42 +2902,45 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
             d.remove::<f32>(coast_id);
         });
     }
+    // Clip to whole cards for the active/target page rather than falling back to `full`.
+    let size_id = sid.with("size");
+    let mut held = None;
     // The shelf's own drag would take an up-and-down swipe too and the page wouldn't move,
     // so the drag is handled here instead, over the cards as last laid out (only as tall
     // as they are, so it doesn't reach the shelves below).
-    use egui::scroll_area::{DragScroll, ScrollSource};
-    let mut area = egui::ScrollArea::horizontal()
-        .id_salt(sid)
-        .max_width(viewport)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .scroll_source(ScrollSource { drag: DragScroll::Never, ..ScrollSource::default() });
-    let size_id = sid.with("size");
-    let mut held = None;
     let cards = ui.ctx().data(|d| d.get_temp::<Vec2>(size_id)).map(|size| Rect::from_min_size(ui.cursor().min, size));
+    let drag = cards.map_or(ShelfDrag::Idle, |rect| {
+        let resp = ui.interact(rect, sid.with("drag"), Sense::DRAG);
+        shelf_drag(ui, &resp, sid.with("axis"))
+    });
     // Sideways scrolling over the shelf (touchpad, Shift+wheel) takes over from any glide,
     // or the glide would put it back.
     if cards.is_some_and(|r| ui.rect_contains_pointer(r)) && ui.input(|i| i.smooth_scroll_delta.x != 0.0) {
         (target, coast) = (None, None);
         stop_glide(ui.ctx());
     }
-    if let Some(rect) = cards {
-        let resp = ui.interact(rect, sid.with("drag"), Sense::DRAG);
-        match shelf_drag(ui, &resp, sid.with("axis")) {
-            ShelfDrag::Move(dx) => {
-                // A drag takes over from any glide.
-                (target, coast) = (None, None);
-                stop_glide(ui.ctx());
-                held = Some((current - dx).clamp(0.0, max_scroll));
-            }
-            ShelfDrag::Coast(dx) => {
-                let c = (current - dx).clamp(0.0, max_scroll);
-                ui.ctx().animate_value_with_time(anim_id, current, 0.0);
-                coast = Some(c);
-                ui.ctx().data_mut(|d| d.insert_temp(coast_id, c));
-            }
-            ShelfDrag::Idle => {}
+    let viewport = page_width_for(stops, page_widths, target.unwrap_or(current), full);
+    let drag_max = (content_width - viewport).max(0.0);
+    match drag {
+        ShelfDrag::Move(dx) => {
+            (target, coast) = (None, None);
+            stop_glide(ui.ctx());
+            held = Some((current - dx).clamp(0.0, drag_max));
         }
+        ShelfDrag::Coast(dx) => {
+            let c = (current - dx).clamp(0.0, drag_max);
+            ui.ctx().animate_value_with_time(anim_id, current, 0.0);
+            coast = Some(c);
+            ui.ctx().data_mut(|d| d.insert_temp(coast_id, c));
+        }
+        ShelfDrag::Idle => {}
     }
+    use egui::scroll_area::{DragScroll, ScrollSource};
+    let mut area = egui::ScrollArea::horizontal()
+        .id_salt(sid)
+        .max_width(viewport)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(ScrollSource { drag: DragScroll::Never, ..ScrollSource::default() });
     if let Some(x) = held {
         area = area.horizontal_scroll_offset(x);
     } else if let Some(t) = target.or(coast) {
@@ -2575,13 +2960,9 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     });
     // For the header's next frame: it's drawn before the shelf.
     let at = target.unwrap_or(out.state.clamped_offset().x);
-    let goes = |nudge| shelf_page_target(&starts, step, at, nudge);
+    let goes = |nudge| shelf_offset_target(stops, at, nudge);
     let arrows = (goes(-1) < at - 0.5, goes(1) > at + 0.5);
-    let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
-    if was != arrows {
-        ui.ctx().request_repaint();
-    }
-    (out.inner, reached_end)
+    (out.inner, arrows, reached_end)
 }
 
 /// What a drag on a shelf asks of it this frame: move it by, or coast it on by, points.
@@ -2666,6 +3047,10 @@ pub fn paint_remote(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint:
 
 /// [`paint_remote`], false when the image couldn't be had.
 fn remote_shown(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint: Color32) -> bool {
+    remote_shown_with(ui, url, rect, radius, tint, |_| uv)
+}
+
+fn remote_shown_with(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color32, uv_for: impl FnOnce(Vec2) -> Rect) -> bool {
     let fade = 0.22 / f64::from(theme::anim_speed());
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
@@ -2684,6 +3069,7 @@ fn remote_shown(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint: Col
             if a < 1.0 {
                 ctx.request_repaint();
             }
+            let uv = uv_for(texture.size);
             let tint = tint.gamma_multiply(theme::ease_out(a));
             if crate::preset::active().app.squircle && radius >= 6.0 {
                 paint_squircle_image(ui.painter(), texture.id, rect, radius, uv, tint);
@@ -2792,8 +3178,47 @@ mod artist_link_tests {
 }
 
 #[cfg(test)]
+mod wide_cover_tests {
+    use super::{Thumb, fetch_px, wants_bigger};
+
+    /// A 320-wide card at 1x asks for 360 px: a 400×225 thumbnail covers that across, so
+    /// it doesn't fetch `maxresdefault`. A square card of the same size does.
+    #[test]
+    fn wide_cards_compare_the_width_only() {
+        let t = Thumb { url: String::new(), width: 400, height: 225 };
+        let px = fetch_px(320);
+        assert_eq!(px, 360);
+        assert!(!wants_bigger(px, &t, true));
+        assert!(wants_bigger(px, &t, false));
+        assert!(wants_bigger(fetch_px(640), &t, true));
+    }
+}
+
+#[cfg(test)]
 mod shelf_scroll_tests {
-    use super::{shelf_page_starts, shelf_page_target};
+    use super::{mixed_page_layout, page_width_for, shelf_offset_target, shelf_page_starts, shelf_page_target};
+
+    #[test]
+    fn mixed_width_shelves_stop_on_whole_cards_without_cutting_any() {
+        let widths = [180.0, 320.0, 180.0, 320.0, 180.0, 320.0];
+        let layout = mixed_page_layout(&widths, 18.0, 900.0);
+        assert_eq!(layout.stops, [0.0, 734.0]);
+        assert_eq!(layout.page_widths, [716.0, 856.0]);
+        assert_eq!(layout.content_width, 1590.0);
+        assert_eq!(shelf_offset_target(&layout.stops, 0.0, 1), 734.0);
+        assert_eq!(shelf_offset_target(&layout.stops, 734.0, -1), 0.0);
+
+        // Micro scroll offsets keep the page's whole-card width instead of snapping to `full`.
+        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 0.0, 900.0), 716.0);
+        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 12.0, 900.0), 716.0);
+        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 733.0, 900.0), 856.0);
+
+        // Four cards: last page starts on card 1 (320, 180, 320) instead of leaving card 3 alone or slicing card 0.
+        let four = mixed_page_layout(&widths[..4], 18.0, 900.0);
+        assert_eq!(four.stops, [0.0, 198.0]);
+        assert_eq!(four.page_widths, [716.0, 856.0]);
+        assert_eq!(four.content_width, 1054.0);
+    }
 
     #[test]
     fn a_squircle_has_only_real_points(){
@@ -3157,6 +3582,39 @@ mod shelf_touch_tests {
         }
         assert_eq!(p.arrows, (false, true));
     }
+
+    #[test]
+    fn vertical_macos_trackpad_scroll_over_a_shelf_leaves_the_shelf_still() {
+        let mut p = Page::new(false);
+        let mut glide = super::super::wheel::Glide::macos();
+        let over = p.on(0, 300.0);
+        p.frame(vec![Event::PointerMoved(over)]);
+        let wheel = |x, y, phase, source| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(x, y),
+            phase,
+            modifiers: Modifiers::NONE,
+            source,
+        };
+        let seq = [
+            wheel(-1.5, -18.0, TouchPhase::Start, egui::MouseWheelSource::Trackpad),
+            wheel(-3.0, -28.0, TouchPhase::Move, egui::MouseWheelSource::Trackpad),
+            wheel(-3.0, -28.0, TouchPhase::Move, egui::MouseWheelSource::Trackpad),
+            wheel(0.0, 0.0, TouchPhase::End, egui::MouseWheelSource::Trackpad),
+            wheel(-6.0, -5.0, TouchPhase::Start, egui::MouseWheelSource::Momentum),
+            wheel(-4.0, -3.0, TouchPhase::Move, egui::MouseWheelSource::Momentum),
+            wheel(0.0, 0.0, TouchPhase::End, egui::MouseWheelSource::Momentum),
+        ];
+        for ev in seq {
+            let mut events = vec![ev];
+            glide.filter(&mut events, p.time, 1.0 / 60.0, 600.0);
+            p.frame(events);
+        }
+        p.idle(2);
+        let seen = p.seen();
+        assert!(seen.page > 40.0, "the page didn't scroll vertically: {seen:?}");
+        assert_eq!(seen.shelf, [0.0, 0.0], "the shelf captured horizontal scroll: {seen:?}");
+    }
 }
 
 #[cfg(test)]
@@ -3215,6 +3673,34 @@ mod time_tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_song_row_has_room_for_hours() {
+        // Every bundled font: the duration, right-aligned, stays clear of the like button.
+        for bytes in [
+            &include_bytes!("../../assets/fonts/Inter-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/DMSans-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/Figtree-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/GoogleSansFlex-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/InstrumentSans-Regular.ttf")[..],
+        ] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("f".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes.to_vec())));
+            fonts.families.insert(egui::FontFamily::Proportional, vec!["f".into()]);
+            ctx.set_fonts(fonts);
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let font = egui::FontId::proportional(13.0);
+                let width = |s: &str| super::time_galley(ui, s, font.clone(), egui::Color32::WHITE).rows[0].row.size.x;
+                for (secs, s) in [(3599, "59:59"), (35_999, "9:59:59"), (36_000, "10:00:00"), (86_399, "23:59:59")] {
+                    let room = super::time_col_w(secs);
+                    assert!(width(s) + 2.0 <= room, "{s}: {} in {room}", width(s));
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -3526,3 +4012,437 @@ mod hidden_song_tests {
         assert!(!song_hidden(&ctx, "b"));
     }
 }
+
+#[cfg(test)]
+mod double_click_tests {
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    use super::{Click, RowClick, RowOpts, RowPick, row_activated, row_click, row_click_does, set_double_click_to_play, track_row};
+    use crate::model::Track;
+    use crate::ui::queue::Picked;
+    use crate::ui::{LibTab, Page, Selection};
+
+    pub(super) fn opts(selected: Option<bool>) -> RowOpts {
+        RowOpts {
+            number: None,
+            show_album: false,
+            plays_col: false,
+            dur_w: 52.0,
+            current: false,
+            playing: false,
+            accent: egui::Color32::RED,
+            time: 0.0,
+            liked: false,
+            added: None,
+            pick: false,
+            selected,
+            remove: None,
+            queue_remove: None,
+            album_artists: false,
+            replays: false,
+            hidden: false,
+            artist_col: false,
+        }
+    }
+
+    /// One song row in a list that picks into `sel`, as `pages::list` has it, frame by frame.
+    struct Harness {
+        ctx: egui::Context,
+        time: f64,
+        page: Page,
+        sel: Selection,
+        mid: Pos2,
+        row: Option<egui::Id>,
+    }
+
+    impl Harness {
+        fn new(double_to_play: bool) -> Self {
+            let ctx = egui::Context::default();
+            set_double_click_to_play(&ctx, double_to_play);
+            let mut h = Self { ctx, time: 0.0, page: Page::Library(LibTab::Songs), sel: Selection::default(), mid: Pos2::ZERO, row: None };
+            h.frame(vec![], false);
+            h
+        }
+
+        /// A frame with `events`; whether the row played, and with `transfer` a click picks
+        /// for a transfer.
+        fn frame(&mut self, events: Vec<Event>, transfer: bool) -> bool {
+            self.time += 0.05;
+            let track = Track { id: "t1".into(), title: "Song".into(), ..Track::default() };
+            let (sel, page) = (&mut self.sel, &self.page);
+            let (mut mid, mut row, mut played) = (Pos2::ZERO, None, false);
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0))), time: Some(self.time), events, ..Default::default() };
+            let mut output = self.ctx.run_ui(input, |ui| {
+                mid = ui.cursor().min + vec2(200.0, 24.0);
+                let selecting = sel.on(page);
+                let resp = track_row(ui, &track, &opts(selecting.then(|| sel.rows.contains(&0))), &mut Vec::new());
+                row = Some(resp.id);
+                let click = row_click(ui, &resp, transfer, selecting, sel.active);
+                played = sel.click(page, 0, None, click);
+            });
+            output.textures_delta.clear();
+            (self.mid, self.row) = (mid, row);
+            played
+        }
+
+        /// Press and let go on the row; whether it played.
+        fn click(&mut self, modifiers: Modifiers) -> bool {
+            self.click_at(self.mid, modifiers)
+        }
+
+        /// Where the checkbox leads the row while picking: the cover's or number's spot.
+        fn on_box(&self) -> Pos2 {
+            Pos2::new(self.mid.x - 190.0, self.mid.y)
+        }
+
+        /// Press and let go at `mid`; whether it played.
+        fn click_at(&mut self, mid: Pos2, modifiers: Modifiers) -> bool {
+            // Held through the click, as egui reads them.
+            let a = self.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(mid), Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers }], false);
+            let b = self.frame(vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers }], false);
+            a || b
+        }
+    }
+
+    #[test]
+    fn with_double_click_to_play_a_click_selects_the_row_and_a_second_one_plays_it_still_selected() {
+        let mut h = Harness::new(true);
+        assert!(!h.click(Modifiers::NONE), "one click doesn't play");
+        assert!(h.sel.on(&h.page), "it selects the row, so the selection bar's actions take it");
+        assert_eq!(h.sel.rows, [0].into());
+        assert!(!h.sel.active, "not the Select button's mode");
+        assert!(h.click(Modifiers::NONE), "the second click of a double one plays");
+        assert_eq!(h.sel.rows, [0].into(), "and doesn't take the row back out");
+    }
+
+    #[test]
+    fn with_double_click_to_play_enter_on_the_row_plays_it() {
+        let mut h = Harness::new(true);
+        let row = h.row.unwrap();
+        h.ctx.memory_mut(|m| m.request_focus(row));
+        h.frame(vec![], false);
+        let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(h.frame(vec![enter], false), "the keyboard has no double click: Enter plays");
+        assert!(h.sel.rows.is_empty(), "and doesn't pick");
+    }
+
+    #[test]
+    fn with_double_click_to_play_a_click_on_the_cover_plays_without_picking() {
+        let mut h = Harness::new(true);
+        let at = Pos2::new(h.mid.x - 180.0, h.mid.y);
+        assert!(h.click_at(at, Modifiers::NONE), "clicking the cover's play icon plays on a single click");
+        assert!(h.sel.rows.is_empty(), "and does not enter selection mode");
+    }
+
+    #[test]
+    fn with_double_click_to_play_a_double_click_on_the_cover_plays_once() {
+        let mut h = Harness::new(true);
+        let at = Pos2::new(h.mid.x - 180.0, h.mid.y);
+        assert!(h.click_at(at, Modifiers::NONE), "the first click plays");
+        // A second Play of the song playing would pause it.
+        assert!(!h.click_at(at, Modifiers::NONE), "the second click of the double one doesn't play it again");
+        assert!(h.sel.rows.is_empty(), "nor picks it");
+    }
+
+    #[test]
+    fn with_double_click_to_play_ctrl_click_on_the_cover_still_picks() {
+        let mut h = Harness::new(true);
+        let at = Pos2::new(h.mid.x - 180.0, h.mid.y);
+        assert!(!h.click_at(at, Modifiers::COMMAND), "Ctrl-click on the cover still picks");
+        assert_eq!(h.sel.rows, [0].into());
+    }
+
+    #[test]
+    fn with_double_click_to_play_enter_plays_with_the_pointer_on_the_checkbox() {
+        let mut h = Harness::new(true);
+        assert!(!h.click(Modifiers::NONE));
+        assert_eq!(h.sel.rows, [0].into());
+        // Past the double click's time, with the pointer resting on the checkbox.
+        h.time += 1.0;
+        let (row, at) = (h.row.unwrap(), h.on_box());
+        h.ctx.memory_mut(|m| m.request_focus(row));
+        h.frame(vec![Event::PointerMoved(at)], false);
+        let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(h.frame(vec![enter], false), "Enter plays, not the checkbox under the pointer");
+        assert_eq!(h.sel.rows, [0].into(), "and leaves the picks alone");
+    }
+
+    #[test]
+    fn with_double_click_to_play_ctrl_click_still_adds_to_the_picks() {
+        let mut h = Harness::new(true);
+        assert!(!h.click(Modifiers::COMMAND));
+        assert_eq!(h.sel.rows, [0].into());
+        assert!(!h.click(Modifiers::COMMAND), "Ctrl-click takes it back out");
+        assert!(h.sel.rows.is_empty());
+    }
+
+    #[test]
+    fn choosing_a_transfer_match_a_single_click_picks_it_with_double_click_to_play_on() {
+        let mut h = Harness::new(true);
+        let mid = h.mid;
+        h.frame(vec![Event::PointerMoved(mid), Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }], true);
+        assert!(h.frame(vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }], true));
+        assert!(h.sel.rows.is_empty());
+    }
+
+    #[test]
+    fn without_double_click_to_play_a_click_plays() {
+        let mut h = Harness::new(false);
+        assert!(h.click(Modifiers::NONE));
+        assert!(h.sel.rows.is_empty());
+    }
+
+    #[test]
+    fn row_activated_waits_for_the_double_click_unless_a_transfer_match_is_being_chosen() {
+        let ctx = egui::Context::default();
+        set_double_click_to_play(&ctx, true);
+        let track = Track { id: "t1".into(), title: "Song".into(), ..Track::default() };
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 0.05;
+            let mut got = (Pos2::ZERO, false, false);
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0))), time: Some(time), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mid = ui.cursor().min + vec2(200.0, 24.0);
+                let resp = track_row(ui, &track, &opts(None), &mut Vec::new());
+                got = (mid, row_activated(ui, &resp, false), row_activated(ui, &resp, true));
+            });
+            output.textures_delta.clear();
+            got
+        };
+        let (mid, ..) = frame(vec![]);
+        let press = |pressed| Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(mid), press(true)]);
+        assert_eq!(frame(vec![press(false)]), (mid, false, true), "one click: only the transfer pick");
+        frame(vec![press(true)]);
+        assert!(frame(vec![press(false)]).1, "a double click plays");
+    }
+
+    fn mouse() -> Click {
+        Click { clicked: true, mouse: true, ..Click::default() }
+    }
+
+    #[test]
+    fn what_a_click_on_a_row_does() {
+        let (only, toggle, range) = (Some(RowPick::Only), Some(RowPick::Toggle), Some(RowPick::Range));
+        let double = Click { double: true, ..mouse() };
+        let ctrl = Click { command: true, ..mouse() };
+        let shift = Click { shift: true, ..mouse() };
+        let keyed = Click { clicked: true, ..Click::default() };
+        let on_box = Click { on_box: true, ..mouse() };
+        let on_play = Click { on_play: true, ..mouse() };
+        // Double-click to play: a click picks the row alone, a double one plays it, and
+        // clicking the cover's play icon plays on a single click when not selecting.
+        assert_eq!(row_click_does(mouse(), true, false, false), RowClick { pick: only, play: false });
+        assert_eq!(row_click_does(mouse(), true, true, false), RowClick { pick: only, play: false });
+        assert_eq!(row_click_does(double, true, true, false), RowClick { pick: only, play: true });
+        assert_eq!(row_click_does(on_play, true, false, false), RowClick { pick: None, play: true });
+        assert_eq!(row_click_does(Click { double: true, ..on_play }, true, false, false), RowClick { pick: None, play: false });
+        assert_eq!(row_click_does(Click { command: true, ..on_play }, true, false, false), RowClick { pick: toggle, play: false });
+        assert_eq!(row_click_does(keyed, true, true, false), RowClick { pick: None, play: true });
+        // Ctrl and Shift add to the picks, the checkbox toggles, and the Select button's
+        // mode picks with every click, a double one too.
+        assert_eq!(row_click_does(ctrl, true, false, false), RowClick { pick: toggle, play: false });
+        assert_eq!(row_click_does(shift, true, true, false), RowClick { pick: range, play: false });
+        assert_eq!(row_click_does(on_box, true, true, false), RowClick { pick: toggle, play: false });
+        assert_eq!(row_click_does(double, true, true, true), RowClick { pick: toggle, play: false });
+        // The checkbox doesn't take a double click's second click, nor Enter.
+        assert_eq!(row_click_does(Click { double: true, ..on_box }, true, true, false), RowClick { pick: only, play: true });
+        assert_eq!(row_click_does(Click { on_box: true, ..keyed }, true, true, false), RowClick { pick: None, play: true });
+        // Without it, as before: a click plays, or picks while picking.
+        assert_eq!(row_click_does(mouse(), false, false, false), RowClick { pick: None, play: true });
+        assert_eq!(row_click_does(keyed, false, false, false), RowClick { pick: None, play: true });
+        assert_eq!(row_click_does(mouse(), false, true, false), RowClick { pick: toggle, play: false });
+        assert_eq!(row_click_does(ctrl, false, false, false), RowClick { pick: toggle, play: false });
+        assert_eq!(row_click_does(Click::default(), true, true, false), RowClick::default());
+    }
+
+    #[test]
+    fn a_click_picked_row_anchors_shift_click_runs_and_ctrl_click_picks() {
+        let page = Page::Library(LibTab::Songs);
+        let mut sel = Selection::default();
+        let click = |pick| RowClick { pick: Some(pick), play: false };
+        sel.click(&page, 2, None, click(RowPick::Only));
+        sel.click(&page, 5, None, click(RowPick::Range));
+        assert_eq!(sel.rows, (2..=5).collect());
+        sel.click(&page, 8, None, click(RowPick::Toggle));
+        assert_eq!(sel.rows, [2, 3, 4, 5, 8].into());
+        // A plain click picks the row alone again.
+        sel.click(&page, 3, None, click(RowPick::Only));
+        assert_eq!(sel.rows, [3].into());
+        assert!(sel.on(&page) && !sel.active);
+        assert!(!sel.on(&Page::Home), "the picks are the page's own");
+        // Esc and Done clear them.
+        sel.clear();
+        assert!(!sel.on(&page));
+    }
+
+    #[test]
+    fn in_the_queue_a_click_picks_the_row_alone_and_the_pick_button_still_toggles() {
+        let mut q = Picked::default();
+        q.click(4, RowPick::Only);
+        assert!(q.on && !q.mode);
+        assert_eq!(q.rows, [4].into());
+        q.click(6, RowPick::Range);
+        assert_eq!(q.rows, [4, 5, 6].into());
+        q.click(1, RowPick::Only);
+        assert_eq!((q.rows.clone(), q.anchor, q.cursor), ([1].into(), Some(1), Some(1)));
+        q.start();
+        assert!(q.mode && q.rows.is_empty());
+        q.click(2, RowPick::Toggle);
+        q.click(2, RowPick::Toggle);
+        assert!(q.rows.is_empty() && q.on);
+    }
+}
+
+#[cfg(test)]
+mod artist_column_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    use super::{RowColumns, RowOpts, plays_galley, row_columns, track_row};
+    use crate::model::{Link, Target, Track};
+    use crate::ui::Action;
+
+    #[test]
+    fn off_the_columns_are_as_they_were() {
+        let at = |f: f32| Some(10.0 + 800.0 * f);
+        for (show_album, plays_col, title_w, album_x, plays_x) in [
+            (true, true, 800.0 * 0.45, at(0.5), at(0.82)),
+            (true, false, 800.0 * 0.55, at(0.6), None),
+            (false, true, 800.0 * 0.78, None, at(0.82)),
+            (false, false, 800.0, None, None),
+        ] {
+            assert_eq!(row_columns(10.0, 800.0, show_album, plays_col, false), RowColumns { title_w, artist_x: None, album_x, plays_x });
+        }
+        // Narrow, everything stays under the title, with the setting on or not.
+        for (show_album, plays_col) in [(true, true), (true, false), (false, true), (false, false)] {
+            let narrow = RowColumns { title_w: 400.0, artist_x: None, album_x: None, plays_x: None };
+            assert_eq!(row_columns(10.0, 400.0, show_album, plays_col, false), narrow);
+            assert_eq!(row_columns(10.0, 400.0, show_album, plays_col, true), narrow);
+        }
+    }
+
+    #[test]
+    fn on_a_wide_row_the_artists_get_a_column_between_the_title_and_the_rest() {
+        let (x, avail) = (10.0, 600.0);
+        for (show_album, plays_col) in [(true, true), (true, false), (false, true), (false, false)] {
+            let c = row_columns(x, avail, show_album, plays_col, true);
+            let ax = c.artist_x.expect("an artist column");
+            assert!(x + c.title_w + 10.0 <= ax, "the title runs into the artists: {c:?}");
+            assert_eq!(c.album_x.is_some(), show_album, "{c:?}");
+            assert_eq!(c.plays_x.is_some(), plays_col, "{c:?}");
+            // The next column leaves the artists room, and the album room before the plays.
+            let next = c.album_x.or(c.plays_x).unwrap_or(x + avail);
+            assert!(next - ax >= 120.0, "{c:?}");
+            if let (Some(al), Some(p)) = (c.album_x, c.plays_x) {
+                assert!(p - al >= 100.0, "{c:?}");
+            }
+            // The plays column lines up with rows without the artist column.
+            assert_eq!(c.plays_x, row_columns(x, avail, show_album, plays_col, false).plays_x);
+        }
+    }
+
+    #[test]
+    fn a_long_play_count_stops_before_the_heart() {
+        let ctx = egui::Context::default();
+        // A row's text starts after its cover; the heart's slot starts at `text_right`.
+        let x = 100.0;
+        for plays in ["986M прослушиваний", "986 млн прослушиваний", "7,1 млрд прослушиваний", "986 مليون استماعاً"] {
+            for avail in [530.0, 600.0, 700.0, 900.0] {
+                for artist_col in [false, true] {
+                    let text_right = x + avail;
+                    let px = row_columns(x, avail, true, true, artist_col).plays_x.expect("a plays column");
+                    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                        // Before, the whole count was drawn, past the heart on rows this narrow.
+                        let whole = ui.painter().layout_no_wrap(plays.to_owned(), crate::theme::regular(13.5), egui::Color32::WHITE);
+                        if avail <= 600.0 && plays.starts_with("986 млн") {
+                            assert!(px + whole.size().x > text_right, "{plays:?} at {avail}: the count would have fit anyway");
+                        }
+                        let g = plays_galley(ui, plays, px, text_right, egui::Color32::WHITE);
+                        assert!(px + g.size().x <= text_right - 8.0 + 0.5, "{plays:?} at {avail}, artist column {artist_col}: ends at {} past {}", px + g.size().x, text_right - 8.0);
+                        // A short one is shown whole.
+                        let short = plays_galley(ui, "1M", px, text_right, egui::Color32::WHITE);
+                        assert!(!super::is_elided(&short, "1M"));
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    /// A click at `x` across the middle of a wide row (1200 points); what it did.
+    fn click_at(x: f32, artist_col: bool) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let track = Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            artists: vec![Link { name: "Someone".into(), id: Some("UC1".into()) }, Link { name: "Another".into(), id: Some("UC2".into()) }],
+            ..Track::default()
+        };
+        let o = RowOpts { artist_col, ..super::double_click_tests::opts(None) };
+        let mut acts = Vec::new();
+        // The row's middle, and whether it was clicked.
+        let mut frame = |time: f64, events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 200.0))), time: Some(time), events, ..Default::default() };
+            let mut got = (0.0, false);
+            let mut output = ctx.run_ui(input, |ui| {
+                let resp = track_row(ui, &track, &o, &mut acts);
+                got = (resp.rect.center().y, resp.clicked());
+            });
+            output.textures_delta.clear();
+            got
+        };
+        let (cy, _) = frame(0.05, vec![]);
+        let at = pos2(x, cy);
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (_, a) = frame(0.1, vec![Event::PointerMoved(at), press(true)]);
+        let (_, b) = frame(0.15, vec![press(false)]);
+        let clicked = a || b;
+        let artist = acts.iter().any(|a| matches!(a, Action::Open(Target::Artist(_))));
+        (artist, clicked)
+    }
+
+    #[test]
+    fn the_artist_column_links_and_every_other_click_is_the_rows() {
+        let xs = (100..1000).step_by(20).map(|x| x as f32);
+        let hits: Vec<(f32, bool, bool)> = xs.clone().map(|x| { let (a, r) = click_at(x, true); (x, a, r) }).collect();
+        assert!(hits.iter().any(|&(_, a, _)| a), "no artist link in the column");
+        for &(x, artist, row) in &hits {
+            // A name opens its artist and not the row; everywhere else the row has the click.
+            assert!(artist != row, "at {x}: artist {artist}, row {row}");
+            // Not over the title, at the row's start.
+            assert!(!artist || x > 1200.0 * 0.3, "an artist link over the title at {x}");
+        }
+        // Off, the names are under the title, not across the row's middle.
+        for x in xs {
+            assert_eq!(click_at(x, false), (false, true), "at {x}");
+        }
+    }
+
+    #[test]
+    fn duration_space_is_reserved_only_when_used() {
+        assert_eq!(super::row_duration_width(0.0, false), 0.0);
+        assert_eq!(super::row_duration_width(52.0, false), 52.0);
+        assert_eq!(super::row_duration_width(0.0, true), 52.0);
+        assert_eq!(super::row_duration_width(52.0, true), 52.0);
+        assert_eq!(super::row_duration_width(64.0, true), 64.0);
+    }
+
+    #[test]
+    fn a_list_with_some_durations_keeps_its_columns_lined_up() {
+        use crate::model::Track;
+        let timed = Track { duration: Some(200), ..Track::default() };
+        let untimed = Track { duration: None, ..Track::default() };
+        let long = Track { duration: Some(36_000), ..Track::default() };
+        // Any song with a duration: every row keeps the space, so the album column lines up.
+        assert_eq!(super::list_dur_w([&timed, &untimed]), 52.0);
+        assert_eq!(super::list_dur_w([&untimed, &timed]), 52.0);
+        // One of ten hours or more: every row gets its wider column, before it or after.
+        assert_eq!(super::list_dur_w([&timed, &long, &untimed]), 64.0);
+        assert_eq!(super::list_dur_w([&long, &timed]), 64.0);
+        // None has one (the home page's songs with play counts): no row keeps it.
+        assert_eq!(super::list_dur_w([&untimed, &untimed]), 0.0);
+        assert_eq!(super::list_dur_w(std::iter::empty::<&Track>()), 0.0);
+    }
+}
+

@@ -34,6 +34,94 @@ pub(super) const TOUCHPAD_SCALE: f32 = 2.5;
 const MAX_SPEED: f32 = 6000.0 * TOUCHPAD_SCALE;
 /// How long a pause ends a scroll, seconds, as egui's own timeout does.
 pub(super) const PAUSE: f64 = 0.15;
+/// Travel before locking a macOS trackpad gesture to its dominant axis, points.
+const AXIS_LOCK_PX: f32 = 4.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+}
+
+/// Locks macOS trackpad and momentum deltas onto the gesture's dominant axis so small
+/// lateral drift during a vertical scroll doesn't move horizontal shelves underneath.
+struct AxisLock {
+    accum: Vec2,
+    locked: Option<Axis>,
+    last_event: f64,
+    /// The last event was the fingers lifting (a `Trackpad` `End`).
+    lifted: bool,
+    /// The last event was a `Trackpad` `Start` straight after lifting, which may really be
+    /// the momentum tail's first event; the next event's source tells which.
+    maybe_tail: bool,
+}
+
+impl Default for AxisLock {
+    fn default() -> Self {
+        Self { accum: Vec2::ZERO, locked: None, last_event: f64::NEG_INFINITY, lifted: false, maybe_tail: false }
+    }
+}
+
+impl AxisLock {
+    fn reset(&mut self) {
+        self.accum = Vec2::ZERO;
+        self.locked = None;
+        self.lifted = false;
+        self.maybe_tail = false;
+    }
+
+    fn apply(&mut self, delta: Vec2, phase: TouchPhase, source: MouseWheelSource, time: f64) -> Vec2 {
+        match source {
+            MouseWheelSource::Trackpad | MouseWheelSource::Momentum => {
+                if time - self.last_event > PAUSE {
+                    self.reset();
+                }
+                self.last_event = time;
+                if phase == TouchPhase::Cancel {
+                    self.reset();
+                    return delta;
+                }
+                let lifted = std::mem::take(&mut self.lifted);
+                let maybe_tail = std::mem::take(&mut self.maybe_tail);
+                if source == MouseWheelSource::Trackpad {
+                    if phase == TouchPhase::Start && lifted && self.locked.is_some() {
+                        // egui-winit can tag the momentum tail's first event as `Trackpad`,
+                        // so keep the lock, but count this event towards a fresh one too.
+                        self.maybe_tail = true;
+                        self.accum = delta.abs();
+                    } else if phase == TouchPhase::Start {
+                        self.reset();
+                    } else if maybe_tail {
+                        // The fingers really are down again: a new gesture, locked afresh.
+                        self.locked = None;
+                    }
+                    self.lifted = phase == TouchPhase::End;
+                }
+                if self.locked.is_none() {
+                    self.accum += delta.abs();
+                    if self.accum.x.max(self.accum.y) >= AXIS_LOCK_PX {
+                        self.locked = Some(if self.accum.y >= self.accum.x { Axis::Y } else { Axis::X });
+                    }
+                }
+                let out = project(delta, self.locked, self.accum);
+                if source == MouseWheelSource::Momentum && phase == TouchPhase::End {
+                    self.reset();
+                }
+                out
+            }
+            _ => delta,
+        }
+    }
+}
+
+fn project(delta: Vec2, locked: Option<Axis>, accum: Vec2) -> Vec2 {
+    match locked {
+        Some(Axis::Y) => Vec2::new(0.0, delta.y),
+        Some(Axis::X) => Vec2::new(delta.x, 0.0),
+        None if accum.y >= accum.x => Vec2::new(0.0, delta.y),
+        None => Vec2::new(delta.x, 0.0),
+    }
+}
 
 pub(super) struct Glide {
     /// Points still to scroll, handed out a frame's share at a time.
@@ -74,6 +162,7 @@ pub(super) struct Glide {
     last_part: f64,
     /// Whether a mouse wheel's notches glide (Settings › Appearance › Smooth scrolling).
     pub(super) smooth: bool,
+    axis_lock: AxisLock,
 }
 
 impl Default for Glide {
@@ -96,11 +185,17 @@ impl Default for Glide {
             kinetic: !cfg!(target_os = "macos"),
             last_part: f64::NEG_INFINITY,
             smooth: true,
+            axis_lock: AxisLock::default(),
         }
     }
 }
 
 impl Glide {
+    #[cfg(test)]
+    pub(super) fn macos() -> Self {
+        Self { kinetic: false, ..Self::default() }
+    }
+
     /// Rewrites one frame's `events`, at frame time `time` (seconds). `predicted_dt` paces
     /// a wheel glide, as it always has. Returns whether a glide is still going, which
     /// needs another frame.
@@ -135,6 +230,7 @@ impl Glide {
                 // fingers resting on the touchpad send nothing, so that's the other way to stop one.
                 if matches!(e, Event::PointerButton { pressed: true, .. } | Event::Key { pressed: true, .. } | Event::WindowFocused(false)) {
                     self.stop_coast();
+                    self.axis_lock.reset();
                 }
                 events.push(e);
                 continue;
@@ -142,6 +238,7 @@ impl Glide {
             if modifiers.command || modifiers.ctrl {
                 // Zooming stops a coast, which would otherwise pick up the Ctrl and zoom on.
                 self.stop_coast();
+                self.axis_lock.reset();
                 events.push(e);
                 continue;
             }
@@ -152,6 +249,11 @@ impl Glide {
                 MouseWheelUnit::Line => delta * NOTCH_PX,
                 MouseWheelUnit::Page => delta * viewport_h * 0.8,
                 MouseWheelUnit::Point if !self.kinetic => {
+                    let delta = if modifiers.shift {
+                        delta
+                    } else {
+                        self.axis_lock.apply(delta, phase, source, time)
+                    };
                     match phase {
                         TouchPhase::Start => {
                             self.touch_end = false;
@@ -924,5 +1026,119 @@ mod tests {
         assert!(!g.busy());
         assert!(!g.filter(&mut Vec::new(), t + dt, dt as f32, 800.0));
         assert!(!g.self_driven());
+    }
+
+    #[test]
+    fn macos_vertical_trackpad_locks_out_incidental_horizontal_momentum() {
+        let mut lock = AxisLock::default();
+        let steps = [
+            (0.00, vec2(-1.0, -10.0), TouchPhase::Start, MouseWheelSource::Trackpad),
+            (0.02, vec2(-3.0, -25.0), TouchPhase::Move, MouseWheelSource::Trackpad),
+            (0.04, vec2(0.0, 0.0), TouchPhase::End, MouseWheelSource::Trackpad),
+            // Momentum tail turns X-dominant, but must remain locked to Y from the gesture.
+            (0.06, vec2(-5.0, -4.0), TouchPhase::Start, MouseWheelSource::Momentum),
+            (0.08, vec2(-6.0, -2.0), TouchPhase::Move, MouseWheelSource::Momentum),
+            (0.10, vec2(-2.0, 0.0), TouchPhase::End, MouseWheelSource::Momentum),
+        ];
+        for (t, delta, phase, source) in steps {
+            let out = lock.apply(delta, phase, source, t);
+            assert_eq!(out.x, 0.0, "unexpected X leak at t={t}: {out:?}");
+        }
+    }
+
+    /// egui-winit reads the momentum flag from the latest raw scroll event, so the first
+    /// event of a momentum tail can come through tagged `Trackpad`. Its `Start` mustn't
+    /// throw away the gesture's lock and let the drifting tail pick a new axis.
+    #[test]
+    fn macos_momentum_start_tagged_as_trackpad_keeps_the_lock() {
+        let mut lock = AxisLock::default();
+        let steps = [
+            (0.00, vec2(-1.0, -10.0), TouchPhase::Start, MouseWheelSource::Trackpad),
+            (0.02, vec2(-3.0, -25.0), TouchPhase::Move, MouseWheelSource::Trackpad),
+            (0.04, vec2(0.0, 0.0), TouchPhase::End, MouseWheelSource::Trackpad),
+            (0.06, vec2(-5.0, -1.0), TouchPhase::Start, MouseWheelSource::Trackpad),
+            (0.08, vec2(-6.0, -2.0), TouchPhase::Move, MouseWheelSource::Momentum),
+            (0.10, vec2(-2.0, -1.0), TouchPhase::Move, MouseWheelSource::Momentum),
+            (0.12, vec2(0.0, 0.0), TouchPhase::End, MouseWheelSource::Momentum),
+        ];
+        for (t, delta, phase, source) in steps {
+            let out = lock.apply(delta, phase, source, t);
+            assert_eq!(out.x, 0.0, "unexpected X leak at t={t}: {out:?}");
+        }
+    }
+
+    /// Putting the fingers straight back down for a sideways swipe is a new gesture: once
+    /// its `Move`s come in as `Trackpad`, it gets its own lock.
+    #[test]
+    fn macos_new_swipe_right_after_lifting_locks_afresh() {
+        let mut lock = AxisLock::default();
+        let steps = [
+            (0.00, vec2(-1.0, -10.0), TouchPhase::Start),
+            (0.02, vec2(0.0, 0.0), TouchPhase::End),
+            (0.04, vec2(-6.0, -1.0), TouchPhase::Start),
+        ];
+        for (t, delta, phase) in steps {
+            lock.apply(delta, phase, MouseWheelSource::Trackpad, t);
+        }
+        let out = lock.apply(vec2(-12.0, -1.0), TouchPhase::Move, MouseWheelSource::Trackpad, 0.06);
+        assert_eq!(out, vec2(-12.0, 0.0));
+    }
+
+    #[test]
+    fn macos_horizontal_trackpad_locks_x_and_new_vertical_start_resets_it() {
+        let mut lock = AxisLock::default();
+        let out = lock.apply(vec2(-12.0, -2.0), TouchPhase::Start, MouseWheelSource::Trackpad, 0.0);
+        assert_eq!(out, vec2(-12.0, 0.0));
+
+        lock.apply(vec2(0.0, 0.0), TouchPhase::End, MouseWheelSource::Trackpad, 0.02);
+
+        let out = lock.apply(vec2(-2.0, -5.0), TouchPhase::Start, MouseWheelSource::Momentum, 0.04);
+        assert_eq!(out, vec2(-2.0, 0.0));
+
+        // A new vertical Trackpad Start overrides the prior horizontal momentum lock.
+        let out = lock.apply(vec2(-1.0, -14.0), TouchPhase::Start, MouseWheelSource::Trackpad, 0.06);
+        assert_eq!(out, vec2(0.0, -14.0));
+    }
+
+    #[test]
+    fn macos_shift_bypasses_axis_lock_and_zoom_passes_untouched() {
+        let mut g = Glide::macos();
+        let zoom = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(1.0, 4.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::COMMAND,
+            source: MouseWheelSource::Trackpad,
+        };
+        let mut out = vec![zoom.clone()];
+        g.filter(&mut out, 0.0, FRAME, 800.0);
+        assert_eq!(out, vec![zoom]);
+
+        let shifted = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(-2.0, -10.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::SHIFT,
+            source: MouseWheelSource::Trackpad,
+        };
+        let mut out = vec![shifted];
+        let mut t = 1.0;
+        g.filter(&mut out, t, FRAME, 800.0);
+        let mut sum = out.iter().fold(Vec2::ZERO, |sum, e| match e {
+            Event::MouseWheel { delta, .. } => sum + *delta,
+            _ => sum,
+        });
+        for _ in 0..60 {
+            t += f64::from(FRAME);
+            let mut out = Vec::new();
+            if !g.filter(&mut out, t, FRAME, 800.0) {
+                break;
+            }
+            sum += out.iter().fold(Vec2::ZERO, |sum, e| match e {
+                Event::MouseWheel { delta, .. } => sum + *delta,
+                _ => sum,
+            });
+        }
+        assert!((sum - vec2(-2.0, -10.0)).length() < 0.5, "{sum:?}");
     }
 }
