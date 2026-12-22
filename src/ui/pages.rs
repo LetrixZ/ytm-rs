@@ -3230,7 +3230,7 @@ fn source_rows(ui: &mut Ui, list: &[crate::sources::UserSource], test: &super::S
     let (mut change, mut try_out) = (None, None);
     let testing = matches!(test, Some((_, None)));
     for (i, s) in list.iter().enumerate() {
-        let row = setting_row_response(ui, &s.name, Some(&s.host()), 320.0, |ui| {
+        let row = setting_row_response(ui, &s.name, Some(&s.host()), "", 320.0, |ui| {
             let mut on = s.enabled;
             if toggle(ui, &mut on, &s.name).changed() {
                 change = Some(SourceChange::Switch(i, on));
